@@ -4,9 +4,9 @@
  * chapter 7 (SPI Mode).
  */
 #include "sd.h"
+#include <inttypes.h>   /* PRIu32: printf formats for uint32_t (lesson 17) */
 #include <stdio.h>
 #include <string.h>
-#include <time.h>
 
 /* Command indices */
 #define CMD0   0   /* GO_IDLE_STATE           -> R1 */
@@ -36,11 +36,11 @@
 
 #define LOG(sd, ...) do { if ((sd)->verbose) fprintf(stderr, __VA_ARGS__); } while (0)
 
-static uint64_t now_ms(void)
+/* Milliseconds from the platform (lesson 16). 32 bits wrap after 49 days,
+ * so always compare differences: (uint32_t)(now - t0) < timeout. */
+static uint32_t now_ms(void)
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + ts.tv_nsec / 1000000u;
+    return hal_millis();
 }
 
 /* CRC7 over the 5 command bytes (poly x^7 + x^3 + 1). */
@@ -120,7 +120,7 @@ static void deselect(sd_t *sd)
 /* Card holds DO low while busy. */
 static int wait_ready(sd_t *sd, unsigned timeout_ms)
 {
-    uint64_t t0 = now_ms();
+    uint32_t t0 = now_ms();
     do {
         sd->n_busy_polls++;
         if (rx_byte(sd, 32) == 0xFF) return 0;   /* over-reading while busy is harmless */
@@ -165,14 +165,14 @@ static uint8_t send_cmd(sd_t *sd, uint8_t cmd, uint32_t arg)
         r1 = rx_byte(sd, 8);                /* extra bytes stay in rx[] */
         if (!(r1 & 0x80)) break;
     }
-    LOG(sd, "  CMD%-2u arg=0x%08X -> R1=0x%02X\n", cmd, arg, r1);
+    LOG(sd, "  CMD%-2u arg=0x%08" PRIX32 " -> R1=0x%02X\n", cmd, arg, r1);
     return r1;
 }
 
 /* Wait for the start token, then read a data block + CRC. */
 static int read_data(sd_t *sd, uint8_t *buf, size_t len)
 {
-    uint64_t t0 = now_ms();
+    uint32_t t0 = now_ms();
     uint8_t tok;
     do {
         sd->n_token_polls++;
@@ -262,7 +262,7 @@ int sd_init(sd_t *sd, spi_t *spi, uint32_t fast_hz)
     }
 
     /* 4. ACMD41 until card leaves idle (HCS=1 announces SDHC support). */
-    uint64_t t0 = now_ms();
+    uint32_t t0 = now_ms();
     int verbose = sd->verbose, tries = 0;
     do {
         r1 = send_cmd(sd, ACMD41, v2 ? (1u << 30) : 0);
@@ -333,7 +333,7 @@ int sd_read_block(sd_t *sd, uint32_t lba, uint8_t buf[SD_BLOCK_SIZE])
     uint8_t r1 = send_cmd(sd, CMD17, block_addr(sd, lba));
     int rc = (r1 == 0) ? read_data(sd, buf, SD_BLOCK_SIZE) : -1;
     deselect(sd);
-    if (rc) fprintf(stderr, "read LBA %u failed (R1=0x%02X)\n", lba, r1);
+    if (rc) fprintf(stderr, "read LBA %" PRIu32 " failed (R1=0x%02X)\n", lba, r1);
     return rc;
 }
 
@@ -353,7 +353,7 @@ int sd_read_blocks(sd_t *sd, uint32_t lba, uint32_t n, uint8_t *buf)
     uint8_t r12 = send_cmd(sd, CMD12, 0);
     if (r12 & 0x80 || wait_ready(sd, 500) < 0) rc = -1;
     deselect(sd);
-    if (rc) fprintf(stderr, "read LBA %u..%u failed (R1=0x%02X, CMD12 R1=0x%02X)\n",
+    if (rc) fprintf(stderr, "read LBA %" PRIu32 "..%" PRIu32 " failed (R1=0x%02X, CMD12 R1=0x%02X)\n",
                     lba, lba + n - 1, r1, r12);
     return rc;
 }
@@ -449,7 +449,7 @@ int sd_write_blocks(sd_t *sd, uint32_t lba, uint32_t n, const uint8_t *buf)
     if (wait_ready(sd, 500) < 0) rc = -1;
     deselect(sd);
     if (check_status(sd) < 0) rc = -1;
-    if (rc) fprintf(stderr, "write LBA %u..%u failed at block %u\n", lba, lba + n - 1, lba + i - 1);
+    if (rc) fprintf(stderr, "write LBA %" PRIu32 "..%" PRIu32 " failed at block %" PRIu32 "\n", lba, lba + n - 1, lba + i - 1);
     return rc;
 }
 

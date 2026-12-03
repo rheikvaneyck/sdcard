@@ -1,6 +1,6 @@
 #include "fat16.h"
 #include "sd.h"
-#include "spi.h"
+#include "hal_linux.h"
 #include <ctype.h>
 #include <errno.h>
 #include <getopt.h>
@@ -210,6 +210,18 @@ static int wbench(sd_t *sd, spi_t *spi)
     return rc;
 }
 
+/* FILE* adapters for fat16's data callbacks (lesson 16): the library knows
+ * nothing about files; the Linux tool plugs stdio in. */
+static size_t file_read(void *ctx, uint8_t *buf, size_t n)
+{
+    return fread(buf, 1, n, (FILE *)ctx);
+}
+
+static int file_write(void *ctx, const uint8_t *buf, size_t n)
+{
+    return fwrite(buf, 1, n, (FILE *)ctx) == n ? 0 : -1;
+}
+
 static void usage(const char *p)
 {
     fprintf(stderr,
@@ -315,7 +327,7 @@ int main(int argc, char **argv)
         if (!rc) {
             if (!strcmp(cmd, "fatinfo"))   fat16_print_info(&fs);
             else if (!strcmp(cmd, "ls"))   rc = fat16_list(&fs, path, all);
-            else if (!strcmp(cmd, "cat"))  rc = fat16_cat(&fs, path, stdout);
+            else if (!strcmp(cmd, "cat"))  rc = fat16_cat(&fs, path, file_write, stdout);
             else                           rc = fat16_print_chain(&fs, path);
         }
     } else if (!strcmp(cmd, "put")) {
@@ -335,7 +347,7 @@ int main(int argc, char **argv)
             base = base ? base + 1 : local;
             fat16_t fs;
             rc = fat16_mount(&fs, &sd);
-            if (!rc) rc = fat16_put(&fs, dir, base, in, (uint32_t)st.st_size);
+            if (!rc) rc = fat16_put(&fs, dir, base, file_read, in, (uint32_t)st.st_size);
         }
         if (in) fclose(in);
     } else if (!strcmp(cmd, "rm") || !strcmp(cmd, "check") ||
@@ -350,7 +362,10 @@ int main(int argc, char **argv)
             rc = fat16_rmdir(&fs, argv[optind + 1]);
         } else if (!rc) {
             fat16_check_t r;
-            rc = fat16_check(&fs, &r, 1) != 0;          /* problems or error -> exit 1 */
+            size_t ws = fat16_check_work_size(&fs);    /* the APPLICATION decides  */
+            uint8_t *work = malloc(ws);                /* where memory comes from  */
+            rc = !work || fat16_check(&fs, &r, 1, work, ws) != 0;
+            free(work);
         }
     } else if (!strcmp(cmd, "wbench")) {
         rc = wbench(&sd, &spi);

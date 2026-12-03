@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 #include <unistd.h>
 
 static FILE *rep;                         /* test report (stdout/stderr are muted) */
@@ -92,10 +93,16 @@ static sd_t dummy_sd;
 
 static int mount(fat16_t *fs) { return fat16_mount(fs, &dummy_sd); }
 
+static size_t file_read(void *ctx, uint8_t *buf, size_t n) { return fread(buf, 1, n, (FILE *)ctx); }
+static int file_write(void *ctx, const uint8_t *buf, size_t n)
+{
+    return fwrite(buf, 1, n, (FILE *)ctx) == n ? 0 : -1;
+}
+
 static int put_in(fat16_t *fs, const char *dir, const char *name, const void *data, size_t len)
 {
     FILE *in = fmemopen((void *)data, len ? len : 1, "rb");
-    int rc = fat16_put(fs, dir, name, in, (uint32_t)len);
+    int rc = fat16_put(fs, dir, name, file_read, in, (uint32_t)len);
     fclose(in);
     return rc;
 }
@@ -119,14 +126,73 @@ static int cat_equals(fat16_t *fs, const char *path, const void *data, size_t le
     char *buf = NULL;
     size_t sz = 0;
     FILE *out = open_memstream(&buf, &sz);
-    int rc = fat16_cat(fs, path, out);
+    int rc = fat16_cat(fs, path, file_write, out);
     fclose(out);
     int eq = rc == 0 && sz == len && (len == 0 || memcmp(buf, data, len) == 0);
     free(buf);
     return eq;
 }
 
-static int check_clean(fat16_t *fs, fat16_check_t *r) { return fat16_check(fs, r, 0) == 0; }
+static uint8_t g_work[65536 / 8];                  /* check's bitmap, from the caller */
+static int run_check(fat16_t *fs, fat16_check_t *r)
+{
+    return fat16_check(fs, r, 0, g_work, sizeof g_work);
+}
+static int check_clean(fat16_t *fs, fat16_check_t *r) { return run_check(fs, r) == 0; }
+
+/* --- stack painting (lesson 16) -------------------------------------------
+ * Run fn on a stack filled with 0xA5, then see how much of it was overwritten.
+ * That is the deepest the stack ever got: the number a microcontroller needs. */
+enum { STK_SZ = 256 * 1024 };
+static uint8_t g_stk[STK_SZ] __attribute__((aligned(64)));
+struct job { int (*fn)(void); int rc; size_t used; };
+
+/* Measure INSIDE the thread, right after fn returns: the thread library's
+ * own exit code may reach deeper than a small fn and would hide it. */
+static void *job_thunk(void *p)
+{
+    struct job *j = p;
+    volatile uint8_t top;                           /* fn's frames start below this */
+    /* The thread library ran helpers at this depth BEFORE calling us: repaint
+     * everything below our own frame (512 bytes of margin) so only fn counts. */
+    memset(g_stk, 0xA5, (size_t)((const uint8_t *)&top - g_stk) - 512);
+    j->rc = j->fn();
+    size_t i = 0;
+    while (i < STK_SZ && g_stk[i] == 0xA5) i++;     /* the stack grows down */
+    j->used = (size_t)((const uint8_t *)&top - (g_stk + i));
+    return NULL;
+}
+
+static size_t stack_used(int (*fn)(void), int *rc)
+{
+    uint8_t *stk = g_stk;
+    enum { SZ = STK_SZ };
+    memset(stk, 0xA5, SZ);
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setstack(&a, stk, SZ);
+    struct job j = { fn, -1, 0 };
+    pthread_t t;
+    if (pthread_create(&t, &a, job_thunk, &j) != 0) { *rc = -1; return 0; }
+    pthread_join(t, NULL);
+    pthread_attr_destroy(&a);
+    *rc = j.rc;
+    return j.used;
+}
+
+static fat16_t *g_fs;
+static const char *g_csv = "zeit;wert\n1;42\n";
+static char g_data[3000];
+static int op_empty(void) { return 0; }
+static int op_mount(void) { return mount(g_fs); }
+static int op_find(void)  { fat16_dirent_t d; return fat16_find(g_fs, "Messdaten 2026/Januar/werte.csv", &d); }
+static int op_ls(void)    { return fat16_list(g_fs, "Messdaten 2026/Januar", 0); }
+static int op_cat(void)   { return !cat_equals(g_fs, "Messdaten 2026/Januar/werte.csv", g_csv, strlen(g_csv)); }
+static int op_put(void)   { return put_in(g_fs, "Messdaten 2026/Januar", "eine neue lange Datei.txt", g_data, sizeof g_data); }
+static int op_mkdir(void) { return fat16_mkdir(g_fs, "Messdaten 2026/Februar"); }
+static int op_rm(void)    { return fat16_rm(g_fs, "Messdaten 2026/Januar/eine neue lange Datei.txt"); }
+static int op_rmdir(void) { return fat16_rmdir(g_fs, "Messdaten 2026/Februar"); }
+static int op_check(void) { fat16_check_t r; return run_check(g_fs, &r) != 0; }
 
 /* rank of an LBA: 0 = data, 1 = FAT, 2 = directory */
 static int region(uint32_t lba)
@@ -221,7 +287,7 @@ int main(void)
     /* 5. damage the volume on purpose; check must find exactly that.
      *    In the snapshot: hello.txt = cluster 2, the long-name file = 3,4,5,6. */
 #define DAMAGE(what)  do { memcpy(fake_img, base, (size_t)IMG_BLOCKS * 512); what; mount(&fs); \
-                           fat16_check(&fs, &r, 0); } while (0)
+                           run_check(&fs, &r); } while (0)
 
     DAMAGE(set_fat_both(100, 0xFFFF));
     CHECK(r.lost_clusters == 1 && r.broken_chains == 0, "lost cluster found (%u)", r.lost_clusters);
@@ -375,6 +441,29 @@ int main(void)
     }
     CHECK(check_clean(&fs, &r) && r.files == 20 && r.dirs == 1,
           "20 files spill into sector 2 of the cluster (files %u)", r.files);
+
+    /* 8. stack high-water marks (lesson 16) */
+    g_fs = &fs;
+    mount(&fs);
+    fat16_mkdir(&fs, "Messdaten 2026");
+    fat16_mkdir(&fs, "Messdaten 2026/Januar");
+    put_in(&fs, "Messdaten 2026/Januar", "werte.csv", g_csv, strlen(g_csv));
+    static const struct { const char *name; int (*fn)(void); } ops[] = {
+        { "(empty function)", op_empty }, { "mount", op_mount },
+        { "find a/b/c", op_find }, { "ls", op_ls }, { "cat", op_cat },
+        { "put (long name)", op_put }, { "mkdir", op_mkdir }, { "rm", op_rm },
+        { "rmdir", op_rmdir }, { "check", op_check },
+    };
+    int src = 0;
+    size_t worst = 0;
+    fprintf(rep, "stack used per operation (bytes):\n");
+    for (size_t i = 0; i < sizeof ops / sizeof ops[0]; i++) {
+        size_t u = stack_used(ops[i].fn, &src);
+        if (u > worst) worst = u;
+        fprintf(rep, "  %-16s %6zu\n", ops[i].name, u);
+        CHECK(src == 0, "%s succeeded under stack measurement", ops[i].name);
+    }
+    fprintf(rep, "  %-16s %6zu\n", "WORST", worst);
 
     fprintf(rep, "%d checks, %d failed\n", checks, fails);
     free(fake_img);

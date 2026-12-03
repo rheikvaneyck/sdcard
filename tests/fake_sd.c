@@ -7,6 +7,13 @@
 #include "fake_sd.h"
 #include <string.h>
 
+/* Fixed "now" so tests are repeatable: 2026-12-03 12:00:00 (lesson 16). */
+void hal_dos_time(uint16_t *date, uint16_t *time)
+{
+    *date = (uint16_t)((2026 - 1980) << 9 | 12 << 5 | 3);
+    *time = (uint16_t)(12 << 11);
+}
+
 uint8_t  *fake_img;
 uint32_t  fake_blocks;
 uint32_t  fake_nwrites;

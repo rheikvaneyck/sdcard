@@ -3,14 +3,47 @@
 Raw SD-card access in SPI mode via the Linux `spidev` driver. No external libraries.
 
 ## Layout
-- `src/spi.c|h`  thin wrapper over `/dev/spidevX.Y` ioctls (chip-select control)
+- `src/hal.h`    the platform interface: SPI transfer/speed/idle clocks, milliseconds, DOS time
+- `src/hal_linux.c|h` hal.h on Linux: spidev ioctls, clock_gettime, localtime
 - `src/sd.c|h`   SD protocol: init sequence, CID/CSD, single/multi-block read (CMD17/18) and write (CMD24/25), CRC7/CRC16, CMD59 CRC checking, CMD13 status
 - `src/fat16.c|h` FAT16: mount, FAT chains, paths, long file names, ls / cat / chain, put, rm, mkdir, rmdir, check (fsck)
 - `tests/test_lfn.c` unit tests for long-name decoding (`make test`, no card needed)
 - `tests/test_fs.c` put/rm/mkdir/rmdir/check on a RAM disk (`tests/fake_sd.c` replaces the SD driver)
 - `src/main.c`   `sdtool` CLI
 
-## Wiring — current breadboard setup: SPI1, CS on GPIO17
+## Portability (lesson 16)
+`sd.c` and `fat16.c` use only `hal.h`, `<string.h>`, `<ctype.h>` and stdio for messages:
+no malloc, no FILE* in the API (read/write callbacks), no clock calls.
+Compile-time settings for small targets:
+
+| Define | Default | Effect |
+|--------|---------|--------|
+| `FAT16_NAME_MAX` | 766 | bytes per UTF-8 long name in `fat16_dirent_t` (128 → entry shrinks 968 → 328 B) |
+| `FAT16_IO_SECTORS` | 8 (Linux build: 64) | data buffer inside `fat16_t` (8 → 4 KB) |
+| `FAT16_CHECK_DEPTH` | 16 | deepest directory nesting `check` descends into |
+
+`make test` prints the stack high-water mark of each operation (stack painting).
+
+## Raspberry Pi Pico (lesson 17)
+The same `src/sd.c` and `src/fat16.c`, with `pico/hal_pico.c` instead of `hal_linux.c`.
+
+| SD module | Pico pin | GPIO |
+|-----------|----------|------|
+| VCC  | 36 | 3V3(OUT) |
+| GND  | 38 | GND |
+| MISO | 21 | GP16 (SPI0 RX) |
+| CS   | 22 | GP17 |
+| SCK  | 24 | GP18 |
+| MOSI | 25 | GP19 (SPI0 TX) |
+
+    export PICO_SDK_PATH=~/pico/pico-sdk            # SDK 2.3.1
+    cd pico && cmake -S . -B build && cmake --build build -j4
+    # flash: hold BOOTSEL, plug into the Pi, then
+    sudo mount /dev/sda1 /mnt/rp2 && sudo cp build/sdpico.uf2 /mnt/rp2/ && sudo umount /mnt/rp2
+    python3 pico_term.py "ltcbi"                    # commands over /dev/ttyACM0
+    # or interactively: screen /dev/ttyACM0  (keys i l t c b w h)
+
+## Wiring on the Pi (lessons 1-16): SPI1, CS on GPIO17
 Enabled in /boot/firmware/config.txt with `dtoverlay=spi1-1cs,cs0_pin=17` → `/dev/spidev1.0` (default device of sdtool).
 
 | Reader | Pi pin | GPIO |

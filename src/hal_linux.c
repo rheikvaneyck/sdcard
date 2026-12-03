@@ -1,4 +1,4 @@
-#include "spi.h"
+#include "hal_linux.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/spi/spidev.h>
@@ -98,4 +98,21 @@ int spi_clock_idle(spi_t *spi, size_t len)
     int rc = spi_xfer(spi, NULL, NULL, len, false);
     ioctl(spi->fd, SPI_IOC_WR_MODE32, &mode);
     return rc;
+}
+
+/* ---- time (lesson 16: moved here from sd.c and fat16.c) ---------------- */
+
+uint32_t hal_millis(void)
+{
+    return (uint32_t)(now_ns() / 1000000u);
+}
+
+void hal_dos_time(uint16_t *date, uint16_t *time_)
+{
+    time_t t = time(NULL);
+    struct tm tm;
+    localtime_r(&t, &tm);
+    if (tm.tm_year < 80) tm.tm_year = 80;                  /* FAT starts in 1980 */
+    *date  = (uint16_t)((tm.tm_year - 80) << 9 | (tm.tm_mon + 1) << 5 | tm.tm_mday);
+    *time_ = (uint16_t)(tm.tm_hour << 11 | tm.tm_min << 5 | tm.tm_sec / 2);
 }
