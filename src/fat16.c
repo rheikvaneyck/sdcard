@@ -5,7 +5,9 @@
 #include "fat16.h"
 #include <ctype.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* FAT is a PC format: all multi-byte numbers are little-endian. */
 static uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
@@ -187,18 +189,51 @@ static int cluster_valid(const fat16_t *fs, uint32_t c)
     return c >= 2 && c < fs->cluster_count + 2;
 }
 
+/* Write the cached FAT sector back if it was changed (lesson 11).
+ * The same sector goes to EVERY copy of the FAT, FAT 1 first. */
+static int fat_flush(fat16_t *fs)
+{
+    if (!fs->fat_cache_dirty) return 0;
+    uint32_t rel = fs->fat_cache_lba - fs->fat_lba;       /* sector within FAT */
+    for (unsigned i = 0; i < fs->num_fats; i++) {
+        uint32_t lba = fs->fat_lba + i * (uint32_t)fs->sectors_per_fat + rel;
+        if (sd_write_block(fs->sd, lba, fs->fat_cache) < 0) return -1;
+    }
+    fs->fat_cache_dirty = 0;
+    return 0;
+}
+
+/* Make FAT sector `lba` the cached one (flushing the old one first). */
+static int fat_load(fat16_t *fs, uint32_t lba)
+{
+    if (lba == fs->fat_cache_lba) return 0;
+    if (fat_flush(fs) < 0) return -1;
+    if (sd_read_block(fs->sd, lba, fs->fat_cache) < 0) {
+        fs->fat_cache_lba = UINT32_MAX;                   /* cache now invalid */
+        return -1;
+    }
+    fs->fat_cache_lba = lba;
+    return 0;
+}
+
 /* Look up one FAT entry: "which cluster comes after this one?" */
 int fat16_next_cluster(fat16_t *fs, uint16_t cluster, uint16_t *next)
 {
     uint32_t offset = (uint32_t)cluster * 2;              /* 2 bytes per entry */
-    uint32_t lba    = fs->fat_lba + offset / SD_BLOCK_SIZE;
-    uint32_t pos    = offset % SD_BLOCK_SIZE;
+    if (fat_load(fs, fs->fat_lba + offset / SD_BLOCK_SIZE) < 0) return -1;
+    *next = le16(fs->fat_cache + offset % SD_BLOCK_SIZE);
+    return 0;
+}
 
-    if (lba != fs->fat_cache_lba) {                       /* 1-sector cache    */
-        if (sd_read_block(fs->sd, lba, fs->fat_cache) < 0) return -1;
-        fs->fat_cache_lba = lba;
-    }
-    *next = le16(fs->fat_cache + pos);
+/* Change one FAT entry: only in the cache, fat_flush() writes it out. */
+static int fat_set(fat16_t *fs, uint16_t cluster, uint16_t value)
+{
+    uint32_t offset = (uint32_t)cluster * 2;
+    if (fat_load(fs, fs->fat_lba + offset / SD_BLOCK_SIZE) < 0) return -1;
+    uint8_t *p = fs->fat_cache + offset % SD_BLOCK_SIZE;
+    p[0] = (uint8_t)value;                                /* little-endian */
+    p[1] = (uint8_t)(value >> 8);
+    fs->fat_cache_dirty = 1;
     return 0;
 }
 
@@ -245,16 +280,19 @@ typedef struct {
     int      next_seq;          /* sequence number we expect next, 0 = none  */
     int      complete;          /* pieces N..1 all seen, in order            */
     uint8_t  checksum;
+    fat16_slot_t slots[20];     /* where the pieces are on disk (lesson 12)  */
+    int      nslots;
 } lfn_state_t;
 
 static void lfn_reset(lfn_state_t *l)
 {
     l->next_seq = 0;
     l->complete = 0;
+    l->nslots   = 0;
 }
 
 /* Feed one LFN entry. Pieces are stored in reverse: N (flag 0x40), N-1, ..., 1. */
-static void lfn_add(lfn_state_t *l, const uint8_t *e)
+static void lfn_add(lfn_state_t *l, const uint8_t *e, fat16_slot_t where)
 {
     int seq = e[0] & 0x1F;
     if (e[0] & 0x40) {                         /* first stored = last piece  */
@@ -264,6 +302,7 @@ static void lfn_add(lfn_state_t *l, const uint8_t *e)
         l->next_seq = seq;
         l->checksum = e[13];
         l->complete = 0;
+        l->nslots   = 0;
     }
     /* out of order, missing start, or belongs to another name: discard */
     if (l->next_seq == 0 || seq != l->next_seq || e[13] != l->checksum) {
@@ -272,6 +311,7 @@ static void lfn_add(lfn_state_t *l, const uint8_t *e)
     }
     for (int k = 0; k < 13; k++)
         l->name[(seq - 1) * 13 + k] = le16(e + lfn_offsets[k]);
+    l->slots[l->nslots++] = where;             /* remember where it was */
     l->next_seq--;
     if (l->next_seq == 0) l->complete = 1;
 }
@@ -316,16 +356,17 @@ typedef int (*dir_visit_fn)(fat16_t *fs, const fat16_dirent_t *d, void *ctx);
 
 /* Process the 16 entries of one directory sector.
  * Returns 1 to stop (end marker reached or visitor said stop), 0 to go on. */
-static int walk_sector(fat16_t *fs, const uint8_t *b, int show_deleted,
+static int walk_sector(fat16_t *fs, const uint8_t *b, uint32_t lba, int show_deleted,
                        lfn_state_t *lfn, dir_visit_fn visit, void *ctx)
 {
     for (int i = 0; i < SD_BLOCK_SIZE; i += 32) {
         const uint8_t *e = b + i;
+        fat16_slot_t where = { lba, (uint16_t)i };
         if (e[0] == 0x00) return 1;                    /* end of directory   */
 
         if (e[11] == FAT_ATTR_LFN) {                   /* long-name piece    */
             if (e[0] == 0xE5) lfn_reset(lfn);          /* deleted piece      */
-            else              lfn_add(lfn, e);
+            else              lfn_add(lfn, e, where);
             continue;
         }
         if (e[0] == 0xE5) {                            /* deleted entry      */
@@ -337,9 +378,14 @@ static int walk_sector(fat16_t *fs, const uint8_t *b, int show_deleted,
         parse_entry(&d, e);
         /* The long name belongs to this entry only if all pieces arrived
          * and their checksum matches this entry's 8.3 name. */
-        if (!d.deleted && lfn->complete && lfn_checksum(e) == lfn->checksum)
+        d.nslots = 0;
+        if (!d.deleted && lfn->complete && lfn_checksum(e) == lfn->checksum) {
             utf16_to_utf8(lfn->name, (size_t)lfn->total * 13,
                           d.long_name, sizeof d.long_name);
+            memcpy(d.slots, lfn->slots, (size_t)lfn->nslots * sizeof *lfn->slots);
+            d.nslots = (uint8_t)lfn->nslots;
+        }
+        d.slots[d.nslots++] = where;                   /* the 8.3 entry itself */
         lfn_reset(lfn);                                /* used up either way */
 
         if (visit(fs, &d, ctx)) return 1;
@@ -359,7 +405,7 @@ static int walk_dir(fat16_t *fs, uint16_t dir_cluster, int show_deleted,
     if (dir_cluster == 0) {
         for (uint32_t s = 0; s < fs->root_sectors; s++) {
             if (sd_read_block(fs->sd, fs->root_lba + s, b) < 0) return -1;
-            if (walk_sector(fs, b, show_deleted, &lfn, visit, ctx)) return 0;
+            if (walk_sector(fs, b, fs->root_lba + s, show_deleted, &lfn, visit, ctx)) return 0;
         }
         return 0;
     }
@@ -372,7 +418,7 @@ static int walk_dir(fat16_t *fs, uint16_t dir_cluster, int show_deleted,
         uint32_t lba = fat16_cluster_lba(fs, c);
         for (uint32_t s = 0; s < fs->sectors_per_cluster; s++) {
             if (sd_read_block(fs->sd, lba + s, b) < 0) return -1;
-            if (walk_sector(fs, b, show_deleted, &lfn, visit, ctx)) return 0;
+            if (walk_sector(fs, b, lba + s, show_deleted, &lfn, visit, ctx)) return 0;
         }
         int r = chain_next(fs, &c);
         if (r <= 0) return r;                          /* end (0) or error   */
@@ -539,4 +585,605 @@ int fat16_print_chain(fat16_t *fs, const char *path)
     }
     printf("\nloop in cluster chain\n");
     return -1;
+}
+
+/* ======================================================================
+ * Lesson 11: creating a file
+ * ====================================================================== */
+
+/* --- names --------------------------------------------------------------- */
+
+/* UTF-8 -> UTF-16 (the reverse of lesson 10). Returns the number of
+ * UTF-16 units, or -1 for invalid UTF-8 or a name longer than `max`. */
+static int utf8_to_utf16(const char *s, uint16_t *out, int max)
+{
+    const unsigned char *p = (const unsigned char *)s;
+    int n = 0;
+    while (*p) {
+        uint32_t cp;
+        int extra;
+        if      (*p < 0x80)           { cp = *p;        extra = 0; }
+        else if ((*p & 0xE0) == 0xC0) { cp = *p & 0x1F; extra = 1; }
+        else if ((*p & 0xF0) == 0xE0) { cp = *p & 0x0F; extra = 2; }
+        else if ((*p & 0xF8) == 0xF0) { cp = *p & 0x07; extra = 3; }
+        else return -1;                                    /* not a lead byte */
+        p++;
+        for (int i = 0; i < extra; i++, p++) {
+            if ((*p & 0xC0) != 0x80) return -1;            /* missing continuation */
+            cp = cp << 6 | (*p & 0x3F);
+        }
+        if (cp >= 0xD800 && cp <= 0xDFFF) return -1;       /* surrogates aren't characters */
+        if (cp >= 0x10000) {                               /* needs a surrogate pair */
+            if (cp > 0x10FFFF || n + 2 > max) return -1;
+            cp -= 0x10000;
+            out[n++] = (uint16_t)(0xD800 + (cp >> 10));
+            out[n++] = (uint16_t)(0xDC00 + (cp & 0x3FF));
+        } else {
+            if (n + 1 > max) return -1;
+            out[n++] = (uint16_t)cp;
+        }
+    }
+    return n;
+}
+
+/* Characters Windows forbids in file names. */
+static int name_valid(const char *name)
+{
+    size_t len = strlen(name);
+    if (len == 0 || !strcmp(name, ".") || !strcmp(name, "..")) return 0;
+    if (name[len - 1] == '.' || name[len - 1] == ' ') return 0;   /* Windows strips these */
+    for (const unsigned char *p = (const unsigned char *)name; *p; p++)
+        if (*p < 0x20 || strchr("\"*/:<>?\\|", *p)) return 0;
+    return 1;
+}
+
+/* Clean up one part of a name for 8.3: upper case, no spaces or dots,
+ * anything unusual becomes '_'. Each UTF-8 character counts once. */
+static void short_part(const char *src, size_t n, char *dst, size_t dstsz)
+{
+    size_t o = 0;
+    for (size_t i = 0; i < n && o + 1 < dstsz; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == ' ' || c == '.') continue;                /* dropped in 8.3 */
+        if ((c & 0xC0) == 0x80) continue;                  /* UTF-8 continuation */
+        if (isalnum(c) || strchr("$%'-_@~`!(){}^#&", c)) dst[o++] = (char)toupper(c);
+        else dst[o++] = '_';                               /* non-ASCII etc. */
+    }
+    dst[o] = '\0';
+}
+
+struct exists_ctx { const char *name; int found; };
+
+static int exists_visit(fat16_t *fs, const fat16_dirent_t *d, void *ctx)
+{
+    (void)fs;
+    struct exists_ctx *x = ctx;
+    size_t len = strlen(x->name);
+    if (name_matches(d->name, x->name, len) || name_matches(d->long_name, x->name, len)) {
+        x->found = 1;
+        return 1;
+    }
+    return 0;
+}
+
+/* Is `name` already used (as short or long name) in this directory? */
+static int name_exists(fat16_t *fs, uint16_t dir_cluster, const char *name)
+{
+    struct exists_ctx x = { name, 0 };
+    if (walk_dir(fs, dir_cluster, 0, exists_visit, &x) < 0) return -1;
+    return x.found;
+}
+
+/* Make the 11-byte 8.3 name ("NAME    EXT") for `name`.
+ * Sets *need_lfn when the 8.3 form can't represent `name` exactly. */
+static int make_short_name(fat16_t *fs, uint16_t dir_cluster, const char *name,
+                           char name11[11], int *need_lfn)
+{
+    const char *dot = strrchr(name, '.');
+    if (dot == name) dot = NULL;                           /* ".profile": no extension */
+    size_t blen = dot ? (size_t)(dot - name) : strlen(name);
+
+    char base[64], ext[64];
+    short_part(name, blen, base, sizeof base);
+    if (dot) short_part(dot + 1, strlen(dot + 1), ext, sizeof ext);
+    else     ext[0] = '\0';
+    if (base[0] == '\0') strcpy(base, "FILE");
+
+    /* Does "BASE.EXT" give back exactly the original name? */
+    char exact[80];
+    snprintf(exact, sizeof exact, ext[0] ? "%s.%s" : "%s", base, ext);
+    *need_lfn = strlen(base) > 8 || strlen(ext) > 3 || strcmp(exact, name) != 0;
+
+    ext[3] = '\0';                                         /* truncate extension */
+    if (!*need_lfn) {
+        snprintf(name11, 12, "%-8s%-3s", base, ext);       /* pad with spaces */
+        return 0;
+    }
+
+    /* Lossy: try BASE~1 .. BASE~99 until the name is unused. */
+    for (int n = 1; n < 100; n++) {
+        char tail[4], b[9], candidate[13];
+        int tl = snprintf(tail, sizeof tail, "~%d", n);
+        snprintf(b, sizeof b, "%.*s%s", 8 - tl, base, tail);
+        snprintf(candidate, sizeof candidate, ext[0] ? "%s.%s" : "%s", b, ext);
+        int ex = name_exists(fs, dir_cluster, candidate);
+        if (ex < 0) return -1;
+        if (!ex) {
+            snprintf(name11, 12, "%-8s%-3s", b, ext);
+            return 0;
+        }
+    }
+    fprintf(stderr, "%s: no free short name (~1..~99 all used)\n", name);
+    return -1;
+}
+
+/* --- entries ------------------------------------------------------------- */
+
+static void put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void put32(uint8_t *p, uint32_t v)
+{
+    put16(p, (uint16_t)v);
+    put16(p + 2, (uint16_t)(v >> 16));
+}
+
+/* The current local time in DOS format (lesson 8, 8.7, in reverse). */
+static void dos_now(uint16_t *date, uint16_t *time_)
+{
+    time_t t = time(NULL);
+    struct tm tm;
+    localtime_r(&t, &tm);
+    if (tm.tm_year < 80) tm.tm_year = 80;                  /* FAT starts in 1980 */
+    *date = (uint16_t)((tm.tm_year - 80) << 9 | (tm.tm_mon + 1) << 5 | tm.tm_mday);
+    *time_ = (uint16_t)(tm.tm_hour << 11 | tm.tm_min << 5 | tm.tm_sec / 2);
+}
+
+static void build_short_entry(uint8_t *e, const char name11[11], uint16_t cluster, uint32_t size)
+{
+    uint16_t date, tm;
+    dos_now(&date, &tm);
+    memset(e, 0, 32);
+    memcpy(e, name11, 11);
+    e[11] = FAT_ATTR_ARCHIVE;           /* "new or changed since last backup" */
+    put16(e + 14, tm);                  /* creation time  */
+    put16(e + 16, date);                /* creation date  */
+    put16(e + 18, date);                /* last access    */
+    put16(e + 22, tm);                  /* last write time */
+    put16(e + 24, date);                /* last write date */
+    put16(e + 26, cluster);             /* 0 for an empty file */
+    put32(e + 28, size);
+}
+
+/* LFN pieces in on-disk order: last piece first, flagged 0x40 (lesson 10). */
+static int build_lfn_entries(uint8_t *out, const uint16_t *name, int len, uint8_t sum)
+{
+    int n = (len + 12) / 13;
+    for (int i = 0; i < n; i++) {
+        int seq = n - i;
+        uint8_t *e = out + 32 * i;
+        memset(e, 0, 32);
+        e[0]  = (uint8_t)(seq | (i == 0 ? 0x40 : 0));
+        e[11] = FAT_ATTR_LFN;
+        e[13] = sum;
+        for (int k = 0; k < 13; k++) {
+            int idx = (seq - 1) * 13 + k;
+            put16(e + lfn_offsets[k], idx < len ? name[idx] : idx == len ? 0x0000 : 0xFFFF);
+        }
+    }
+    return n;
+}
+
+/* --- free space ---------------------------------------------------------- */
+
+/* LBA of the idx-th sector of a directory. 1 = found, 0 = past the end. */
+static int dir_sector(fat16_t *fs, uint16_t dir_cluster, uint32_t idx, uint32_t *lba)
+{
+    if (dir_cluster == 0) {                                /* root: fixed area */
+        if (idx >= fs->root_sectors) return 0;
+        *lba = fs->root_lba + idx;
+        return 1;
+    }
+    uint16_t c = dir_cluster;
+    for (uint32_t i = 0; i < idx / fs->sectors_per_cluster; i++) {
+        int r = chain_next(fs, &c);
+        if (r <= 0) return r;
+    }
+    *lba = fat16_cluster_lba(fs, c) + idx % fs->sectors_per_cluster;
+    return 1;
+}
+
+/* Find n consecutive free entries (0x00 or 0xE5) in a directory. */
+static int find_free_slots(fat16_t *fs, uint16_t dir_cluster, int n, fat16_slot_t *out)
+{
+    uint8_t b[SD_BLOCK_SIZE];
+    int run = 0;
+    for (uint32_t idx = 0; idx <= fs->cluster_count * fs->sectors_per_cluster; idx++) {
+        uint32_t lba;
+        int r = dir_sector(fs, dir_cluster, idx, &lba);
+        if (r < 0) return -1;
+        if (r == 0) break;
+        if (sd_read_block(fs->sd, lba, b) < 0) return -1;
+        for (uint16_t off = 0; off < SD_BLOCK_SIZE; off += 32) {
+            if (b[off] == 0x00 || b[off] == 0xE5) {
+                out[run].lba = lba;
+                out[run].off = off;
+                if (++run == n) return 0;
+            } else {
+                run = 0;                                   /* must be consecutive */
+            }
+        }
+    }
+    fprintf(stderr, "directory full: no %d consecutive free entries\n", n);
+    return -1;
+}
+
+/* Pick n free clusters, lowest numbers first. Changes nothing on the card. */
+static int find_free_clusters(fat16_t *fs, uint32_t n, uint16_t *out)
+{
+    uint32_t found = 0;
+    for (uint32_t c = 2; c < fs->cluster_count + 2 && found < n; c++) {
+        uint16_t v;
+        if (fat16_next_cluster(fs, (uint16_t)c, &v) < 0) return -1;
+        if (v == FAT16_FREE) out[found++] = (uint16_t)c;
+    }
+    if (found < n) {
+        fprintf(stderr, "card full: need %u clusters, only %u free\n", n, found);
+        return -1;
+    }
+    return 0;
+}
+
+/* --- writing ------------------------------------------------------------- */
+
+static int write_data(fat16_t *fs, const uint16_t *cl, uint32_t ncl, FILE *in, uint32_t size)
+{
+    uint8_t b[SD_BLOCK_SIZE];
+    uint32_t left = size;
+    for (uint32_t i = 0; i < ncl; i++) {
+        uint32_t lba = fat16_cluster_lba(fs, cl[i]);
+        for (uint32_t s = 0; s < fs->sectors_per_cluster && left > 0; s++) {
+            uint32_t n = left < SD_BLOCK_SIZE ? left : SD_BLOCK_SIZE;
+            memset(b, 0, sizeof b);                        /* zero-pad the last sector */
+            if (fread(b, 1, n, in) != n) {
+                fprintf(stderr, "input ended early (file changed while copying?)\n");
+                return -1;
+            }
+            if (sd_write_block(fs->sd, lba + s, b) < 0) return -1;
+            left -= n;
+        }
+    }
+    return 0;
+}
+
+/* Write directory entries into their slots: read-modify-write per sector. */
+static int write_entries(fat16_t *fs, const fat16_slot_t *slots, const uint8_t *ents, int n)
+{
+    uint8_t b[SD_BLOCK_SIZE];
+    uint32_t cur = UINT32_MAX;
+    for (int i = 0; i < n; i++) {
+        if (slots[i].lba != cur) {
+            if (cur != UINT32_MAX && sd_write_block(fs->sd, cur, b) < 0) return -1;
+            if (sd_read_block(fs->sd, slots[i].lba, b) < 0) return -1;
+            cur = slots[i].lba;
+        }
+        memcpy(b + slots[i].off, ents + 32 * i, 32);
+    }
+    return sd_write_block(fs->sd, cur, b);
+}
+
+int fat16_put(fat16_t *fs, const char *dir_path, const char *name, FILE *in, uint32_t size)
+{
+    /* 1. Check everything that can be checked before touching the card. */
+    fat16_dirent_t dir;
+    if (fat16_find(fs, dir_path, &dir) < 0) return -1;
+    if (!(dir.attr & FAT_ATTR_DIRECTORY)) {
+        fprintf(stderr, "%s: not a directory\n", dir_path);
+        return -1;
+    }
+    if (!name_valid(name)) {
+        fprintf(stderr, "'%s': invalid FAT file name\n", name);
+        return -1;
+    }
+    uint16_t uname[FAT16_LFN_MAX];
+    int ulen = utf8_to_utf16(name, uname, FAT16_LFN_MAX);
+    if (ulen < 0) {
+        fprintf(stderr, "'%s': invalid UTF-8 or longer than 255 characters\n", name);
+        return -1;
+    }
+    int ex = name_exists(fs, dir.first_cluster, name);
+    if (ex) {
+        if (ex > 0) fprintf(stderr, "'%s' already exists\n", name);
+        return -1;
+    }
+
+    /* 2. Plan: short name, directory slots, clusters. Still nothing written. */
+    char name11[12];
+    int need_lfn;
+    if (make_short_name(fs, dir.first_cluster, name, name11, &need_lfn) < 0) return -1;
+
+    uint8_t ents[21 * 32];                                 /* <= 20 LFN pieces + 8.3 */
+    int nlfn = need_lfn ? build_lfn_entries(ents, uname, ulen,
+                                            lfn_checksum((const uint8_t *)name11)) : 0;
+    fat16_slot_t slots[21];
+    if (find_free_slots(fs, dir.first_cluster, nlfn + 1, slots) < 0) return -1;
+
+    uint32_t cluster_bytes = (uint32_t)fs->sectors_per_cluster * SD_BLOCK_SIZE;
+    uint32_t ncl = (uint32_t)(((uint64_t)size + cluster_bytes - 1) / cluster_bytes);
+    uint16_t *cl = NULL;
+    if (ncl > 0) {
+        cl = malloc(ncl * sizeof *cl);
+        if (!cl) { perror("malloc"); return -1; }
+        if (find_free_clusters(fs, ncl, cl) < 0) { free(cl); return -1; }
+    }
+
+    /* 3. Write in an order that keeps the card consistent if power fails:
+     *    data -> FAT -> directory entry. Until step 3c the file is invisible. */
+    int rc = 0;
+    if (ncl > 0) {
+        /* 3a. data into clusters that are still marked free */
+        rc = write_data(fs, cl, ncl, in, size);
+        /* 3b. link the chain in the FAT (both copies) */
+        for (uint32_t i = 0; i < ncl && !rc; i++)
+            rc = fat_set(fs, cl[i], i + 1 < ncl ? cl[i + 1] : 0xFFFF);
+        if (!rc) rc = fat_flush(fs);
+    }
+    /* 3c. publish: the directory entry makes the file exist */
+    if (!rc) {
+        build_short_entry(ents + 32 * nlfn, name11, ncl ? cl[0] : 0, size);
+        rc = write_entries(fs, slots, ents, nlfn + 1);
+    }
+
+    if (!rc) {
+        char shown[13];
+        format_83(shown, (const uint8_t *)name11);
+        printf("wrote '%s' (%s), %u bytes, %u cluster%s", name, shown, size,
+               ncl, ncl == 1 ? "" : "s");
+        if (ncl) printf(" starting at %u", cl[0]);
+        printf(", %d directory entr%s\n", nlfn + 1, nlfn ? "ies" : "y");
+    } else {
+        fprintf(stderr, "write FAILED part-way: restore the backup or check the card\n");
+    }
+    free(cl);
+    return rc;
+}
+
+/* ======================================================================
+ * Lesson 12: deleting files and checking the file system
+ * ====================================================================== */
+
+/* Follow a chain and return all its clusters in a malloc'd array.
+ * The WHOLE chain is validated before the caller changes anything. */
+static int collect_chain(fat16_t *fs, uint16_t first, uint16_t **out, uint32_t *n)
+{
+    if (!cluster_valid(fs, first)) {
+        fprintf(stderr, "invalid first cluster %u\n", first);
+        return -1;
+    }
+    uint32_t cap = 16, cnt = 0;
+    uint16_t *a = malloc(cap * sizeof *a);
+    if (!a) return -1;
+
+    uint16_t c = first;
+    for (;;) {
+        if (cnt == cap) {                                  /* grow the array */
+            uint16_t *t = realloc(a, 2 * cap * sizeof *a);
+            if (!t) { free(a); return -1; }
+            a = t;
+            cap *= 2;
+        }
+        a[cnt++] = c;
+        if (cnt > fs->cluster_count) {
+            fprintf(stderr, "loop in cluster chain\n");
+            free(a);
+            return -1;
+        }
+        int r = chain_next(fs, &c);
+        if (r < 0) { free(a); return -1; }
+        if (r == 0) break;                                 /* end of chain */
+    }
+    *out = a;
+    *n = cnt;
+    return 0;
+}
+
+/* Mark entries deleted (first byte 0xE5). The 8.3 entry is the LAST slot
+ * and is written FIRST: the file disappears in one step, and pieces left
+ * behind by a power cut are orphans that every reader ignores. */
+static int mark_deleted(fat16_t *fs, const fat16_slot_t *slots, int n)
+{
+    uint8_t b[SD_BLOCK_SIZE];
+    uint32_t cur = UINT32_MAX;
+    for (int i = n - 1; i >= 0; i--) {
+        if (slots[i].lba != cur) {
+            if (cur != UINT32_MAX && sd_write_block(fs->sd, cur, b) < 0) return -1;
+            if (sd_read_block(fs->sd, slots[i].lba, b) < 0) return -1;
+            cur = slots[i].lba;
+        }
+        b[slots[i].off] = 0xE5;
+    }
+    return n ? sd_write_block(fs->sd, cur, b) : 0;
+}
+
+int fat16_rm(fat16_t *fs, const char *path)
+{
+    fat16_dirent_t f;
+    if (fat16_find(fs, path, &f) < 0) return -1;
+    if (f.nslots == 0 || !strcmp(f.name, ".") || !strcmp(f.name, "..")) {
+        fprintf(stderr, "%s: cannot remove\n", path);
+        return -1;
+    }
+    if (f.attr & FAT_ATTR_DIRECTORY) {
+        fprintf(stderr, "%s: is a directory (rm removes files only)\n", path);
+        return -1;
+    }
+    if (f.attr & (FAT_ATTR_READONLY | FAT_ATTR_SYSTEM)) {
+        fprintf(stderr, "%s: read-only or system file, not removed\n", path);
+        return -1;
+    }
+
+    /* 1. Check: collect and validate the chain. Nothing written yet. */
+    uint16_t *cl = NULL;
+    uint32_t ncl = 0;
+    if (f.first_cluster != 0 && collect_chain(fs, f.first_cluster, &cl, &ncl) < 0) {
+        fprintf(stderr, "%s: cluster chain is damaged, not removed (run 'check')\n", path);
+        return -1;
+    }
+
+    /* 2. Unpublish FIRST: once the entry is gone, nobody uses the clusters.
+     * 3. THEN free the clusters in both FATs.  (Creating was the reverse.) */
+    int rc = mark_deleted(fs, f.slots, f.nslots);
+    for (uint32_t i = 0; i < ncl && !rc; i++) rc = fat_set(fs, cl[i], FAT16_FREE);
+    if (!rc) rc = fat_flush(fs);
+
+    if (!rc)
+        printf("removed '%s', freed %u cluster%s, %u directory entr%s\n",
+               f.long_name[0] ? f.long_name : f.name, ncl, ncl == 1 ? "" : "s",
+               f.nslots, f.nslots == 1 ? "y" : "ies");
+    else
+        fprintf(stderr, "rm FAILED part-way: run 'check'\n");
+    free(cl);
+    return rc;
+}
+
+/* --- check ("fsck") ------------------------------------------------------- */
+
+struct check_ctx {
+    fat16_check_t *r;
+    uint32_t      *owner;       /* owner[c] = id of the entry using cluster c */
+    uint32_t       next_id;
+    int            depth;
+    int            print;
+    int            io_error;
+    char           path[1024];
+};
+
+#define PROBLEM(x, ...) do {                                              \
+        if ((x)->print) { printf("  "); printf(__VA_ARGS__); printf("\n"); } \
+    } while (0)
+
+static int check_visit(fat16_t *fs, const fat16_dirent_t *d, void *ctx)
+{
+    struct check_ctx *x = ctx;
+    if (d->attr & FAT_ATTR_VOLUME_ID) return 0;
+    if (!strcmp(d->name, ".") || !strcmp(d->name, "..")) return 0;
+
+    size_t plen = strlen(x->path);
+    snprintf(x->path + plen, sizeof x->path - plen, "/%s",
+             d->long_name[0] ? d->long_name : d->name);
+    int is_dir = (d->attr & FAT_ATTR_DIRECTORY) != 0;
+    uint32_t id = ++x->next_id;
+    if (is_dir) x->r->dirs++; else x->r->files++;
+
+    /* Follow the chain and claim every cluster for this entry. */
+    uint32_t n = 0;
+    int ok = 1;
+    uint16_t c = d->first_cluster;
+    if (c != 0 && !cluster_valid(fs, c)) {
+        x->r->broken_chains++;
+        PROBLEM(x, "%s: first cluster %u is out of range", x->path, c);
+        ok = 0;
+    }
+    while (c != 0 && ok) {
+        if (x->owner[c] == id) {                       /* we were here before */
+            x->r->broken_chains++;
+            PROBLEM(x, "%s: loop in chain at cluster %u", x->path, c);
+            ok = 0;
+            break;
+        }
+        if (x->owner[c] != 0) {                        /* somebody else's */
+            x->r->cross_linked++;
+            PROBLEM(x, "%s: cluster %u also belongs to another file (cross-linked)", x->path, c);
+            ok = 0;
+            break;
+        }
+        x->owner[c] = id;
+        n++;
+
+        uint16_t next;
+        if (fat16_next_cluster(fs, c, &next) < 0) { x->io_error = 1; return 1; }
+        if (next >= FAT16_EOC) break;                  /* proper end */
+        if (!cluster_valid(fs, next)) {                /* free, bad, out of range */
+            x->r->broken_chains++;
+            PROBLEM(x, "%s: cluster %u -> 0x%04X (%s)", x->path, c, next,
+                    next == FAT16_FREE ? "free" : next == FAT16_BAD ? "bad" : "out of range");
+            ok = 0;
+            break;
+        }
+        c = next;
+    }
+
+    if (!is_dir) {
+        uint32_t cb = (uint32_t)fs->sectors_per_cluster * SD_BLOCK_SIZE;
+        uint32_t want = (uint32_t)(((uint64_t)d->size + cb - 1) / cb);
+        if (ok && n != want) {
+            x->r->size_mismatch++;
+            PROBLEM(x, "%s: size %u needs %u cluster%s, chain has %u",
+                    x->path, d->size, want, want == 1 ? "" : "s", n);
+        }
+    } else if (d->first_cluster == 0) {
+        x->r->broken_chains++;
+        PROBLEM(x, "%s: directory without a cluster", x->path);
+    } else if (ok && x->depth < 32) {                  /* descend */
+        x->depth++;
+        if (walk_dir(fs, d->first_cluster, 0, check_visit, x) < 0) x->io_error = 1;
+        x->depth--;
+    }
+
+    x->path[plen] = '\0';
+    return x->io_error;                                /* stop on read errors */
+}
+
+int fat16_check(fat16_t *fs, fat16_check_t *r, int print)
+{
+    memset(r, 0, sizeof *r);
+    if (fat_flush(fs) < 0) return -1;
+
+    /* 1. Do the FAT copies agree? */
+    if (fs->num_fats >= 2) {
+        uint8_t a[SD_BLOCK_SIZE], b[SD_BLOCK_SIZE];
+        for (uint32_t s = 0; s < fs->sectors_per_fat; s++) {
+            if (sd_read_block(fs->sd, fs->fat_lba + s, a) < 0 ||
+                sd_read_block(fs->sd, fs->fat_lba + fs->sectors_per_fat + s, b) < 0) return -1;
+            for (int i = 0; i < SD_BLOCK_SIZE; i += 2) {
+                if (a[i] == b[i] && a[i + 1] == b[i + 1]) continue;
+                if (++r->fat_mismatch <= 5 && print)
+                    printf("  FAT 1 and FAT 2 differ at entry %u: 0x%04X vs 0x%04X\n",
+                           s * (SD_BLOCK_SIZE / 2) + i / 2, le16(a + i), le16(b + i));
+            }
+        }
+    }
+
+    /* 2. Walk every directory, claim every cluster, check every chain. */
+    struct check_ctx x = { .r = r, .print = print };
+    x.owner = calloc(fs->cluster_count + 2, sizeof *x.owner);
+    if (!x.owner) return -1;
+    if (walk_dir(fs, 0, 0, check_visit, &x) < 0 || x.io_error) {
+        free(x.owner);
+        return -1;
+    }
+
+    /* 3. Clusters marked used that nobody claimed are lost. */
+    for (uint32_t c = 2; c < fs->cluster_count + 2; c++) {
+        uint16_t v;
+        if (fat16_next_cluster(fs, (uint16_t)c, &v) < 0) { free(x.owner); return -1; }
+        if (v != FAT16_FREE) r->used_clusters++;
+        if (v != FAT16_FREE && v != FAT16_BAD && x.owner[c] == 0) {
+            if (++r->lost_clusters <= 10) PROBLEM(&x, "cluster %u is used but belongs to no file (lost)", c);
+        }
+    }
+    free(x.owner);
+
+    uint32_t problems = r->fat_mismatch + r->broken_chains + r->cross_linked +
+                        r->size_mismatch + r->lost_clusters;
+    if (print) {
+        printf("%u files, %u directories, %u of %u clusters used\n",
+               r->files, r->dirs, r->used_clusters, fs->cluster_count);
+        if (problems)
+            printf("PROBLEMS: %u FAT mismatch, %u broken chain, %u cross-linked, "
+                   "%u size mismatch, %u lost cluster\n",
+                   r->fat_mismatch, r->broken_chains, r->cross_linked,
+                   r->size_mismatch, r->lost_clusters);
+        else
+            printf("no problems found\n");
+    }
+    return (int)problems;
 }

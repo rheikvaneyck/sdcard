@@ -17,8 +17,13 @@ build:
 	mkdir -p build
 
 # Unit tests: run on the Pi without touching the SD card.
-test: build/test_lfn
+test: build/test_lfn build/test_fs
 	./build/test_lfn
+	./build/test_fs
+
+# test_fs replaces the real SD driver with a RAM disk (tests/fake_sd.c)
+build/test_fs: tests/test_fs.c tests/fake_sd.c tests/fake_sd.h src/fat16.c src/*.h | build
+	$(CC) $(CFLAGS) -o $@ tests/test_fs.c tests/fake_sd.c src/fat16.c
 
 build/test_lfn: tests/test_lfn.c src/fat16.c src/*.h build/sd.o build/spi.o | build
 	$(CC) $(CFLAGS) -o $@ tests/test_lfn.c build/sd.o build/spi.o

@@ -5,8 +5,9 @@ Raw SD-card access in SPI mode via the Linux `spidev` driver. No external librar
 ## Layout
 - `src/spi.c|h`  thin wrapper over `/dev/spidevX.Y` ioctls (chip-select control)
 - `src/sd.c|h`   SD protocol: init sequence, CID/CSD, single-block read/write, CRC7/CRC16
-- `src/fat16.c|h` read-only FAT16: mount, FAT chains, paths, long file names, ls / cat / chain
+- `src/fat16.c|h` FAT16: mount, FAT chains, paths, long file names, ls / cat / chain, put, rm, check (fsck)
 - `tests/test_lfn.c` unit tests for long-name decoding (`make test`, no card needed)
+- `tests/test_fs.c` put/rm/check on a RAM disk (`tests/fake_sd.c` replaces the SD driver)
 - `src/main.c`   `sdtool` CLI
 
 ## Wiring — current breadboard setup: SPI1, CS on GPIO17
@@ -76,6 +77,14 @@ Enabled in /boot/firmware/config.txt with `dtoverlay=spi1-1cs,cs0_pin=17` → `/
     ./build/sdtool ls "System Volume Information"   # long names work in paths
     make test                       # unit tests
     ./build/sdtool -d /dev/spidev0.1 -s 4000000 info
+
+## Writing (changes the card!)
+    ./build/sdtool dump 0 4096 > backup/card-lba0-4095.img   # backup first
+    ./build/sdtool put notes.txt              # copy a local file to /
+    ./build/sdtool put notes.txt SYSTEM~1     # ... or into a directory
+    ./build/sdtool rm notes.txt               # delete a file
+    ./build/sdtool check                      # fsck-style consistency check (read-only)
+    ./build/sdtool restore 0 < backup/card-lba0-4095.img     # roll back
 
 ## Init sequence (spec Part 1, §7.2.1)
 1. ≥74 clocks at ≤400 kHz with CS high

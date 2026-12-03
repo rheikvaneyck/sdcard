@@ -1,0 +1,233 @@
+/*
+ * End-to-end tests for put, rm and check (lessons 11 and 12), without the card.
+ *
+ * - tests/fake_sd.c replaces the SD driver with a RAM disk,
+ * - mkfs() below formats a tiny FAT16 volume into it,
+ * - then files are created, deleted and the volume is deliberately damaged.
+ */
+#include "../src/fat16.h"
+#include "fake_sd.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static FILE *rep;                         /* test report (stdout/stderr are muted) */
+static int checks, fails;
+#define CHECK(cond, ...) do {                                         \
+        checks++;                                                     \
+        if (!(cond)) {                                                \
+            fails++;                                                  \
+            fprintf(rep, "FAIL line %d: ", __LINE__);                 \
+            fprintf(rep, __VA_ARGS__);                                \
+            fprintf(rep, "\n");                                       \
+        }                                                             \
+    } while (0)
+
+/* --- a tiny FAT16 volume: 1 sector per cluster, 4200 clusters ------------ */
+#define PART_LBA     8
+#define FAT_SECTORS  17                    /* (4200 + 2) * 2 bytes / 512, rounded up */
+#define ROOT_SECTORS 32                    /* 512 entries * 32 bytes / 512 */
+#define CLUSTERS     4200                  /* >= 4085, so it is FAT16 */
+#define PART_SECTORS (1 + 2 * FAT_SECTORS + ROOT_SECTORS + CLUSTERS)
+#define IMG_BLOCKS   (PART_LBA + PART_SECTORS)
+#define FAT1_LBA     (PART_LBA + 1)
+#define ROOT_LBA     (FAT1_LBA + 2 * FAT_SECTORS)
+#define DATA_LBA     (ROOT_LBA + ROOT_SECTORS)
+
+static void w16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void w32(uint8_t *p, uint32_t v) { w16(p, (uint16_t)v); w16(p + 2, (uint16_t)(v >> 16)); }
+
+static void mkfs(uint8_t *img)
+{
+    memset(img, 0, (size_t)IMG_BLOCKS * 512);
+
+    uint8_t *pe = img + 446;               /* MBR, partition 1 */
+    pe[4] = 0x06;                          /* FAT16 */
+    w32(pe + 8, PART_LBA);
+    w32(pe + 12, PART_SECTORS);
+    img[510] = 0x55; img[511] = 0xAA;
+
+    uint8_t *bs = img + PART_LBA * 512;    /* boot sector / BPB (lesson 8) */
+    bs[0] = 0xEB; bs[1] = 0x3C; bs[2] = 0x90;
+    memcpy(bs + 3, "SDTOOL  ", 8);
+    w16(bs + 11, 512);                     /* bytes per sector */
+    bs[13] = 1;                            /* sectors per cluster */
+    w16(bs + 14, 1);                       /* reserved sectors */
+    bs[16] = 2;                            /* number of FATs */
+    w16(bs + 17, ROOT_SECTORS * 16);       /* root entries */
+    w16(bs + 19, PART_SECTORS);            /* total sectors (16 bit) */
+    bs[21] = 0xF8;                         /* media */
+    w16(bs + 22, FAT_SECTORS);
+    bs[38] = 0x29;
+    memcpy(bs + 43, "TESTVOLUME ", 11);
+    memcpy(bs + 54, "FAT16   ", 8);
+    bs[510] = 0x55; bs[511] = 0xAA;
+
+    for (int f = 0; f < 2; f++) {          /* reserved entries 0 and 1 */
+        uint8_t *fat = img + (FAT1_LBA + f * FAT_SECTORS) * 512;
+        w16(fat, 0xFFF8);
+        w16(fat + 2, 0xFFFF);
+    }
+}
+
+/* raw access to FAT entries in the image (to damage it on purpose) */
+static void set_fat(int copy, uint32_t c, uint16_t v)
+{
+    w16(fake_img + (size_t)(FAT1_LBA + copy * FAT_SECTORS) * 512 + c * 2, v);
+}
+static void set_fat_both(uint32_t c, uint16_t v) { set_fat(0, c, v); set_fat(1, c, v); }
+
+/* --- helpers ------------------------------------------------------------- */
+
+static sd_t dummy_sd;
+
+static int mount(fat16_t *fs) { return fat16_mount(fs, &dummy_sd); }
+
+static int put_bytes(fat16_t *fs, const char *name, const void *data, size_t len)
+{
+    FILE *in = fmemopen((void *)data, len ? len : 1, "rb");
+    int rc = fat16_put(fs, "/", name, in, (uint32_t)len);
+    fclose(in);
+    return rc;
+}
+
+static int cat_equals(fat16_t *fs, const char *path, const void *data, size_t len)
+{
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *out = open_memstream(&buf, &sz);
+    int rc = fat16_cat(fs, path, out);
+    fclose(out);
+    int eq = rc == 0 && sz == len && (len == 0 || memcmp(buf, data, len) == 0);
+    free(buf);
+    return eq;
+}
+
+static int check_clean(fat16_t *fs, fat16_check_t *r) { return fat16_check(fs, r, 0) == 0; }
+
+/* rank of an LBA: 0 = data, 1 = FAT, 2 = directory */
+static int region(uint32_t lba)
+{
+    if (lba >= DATA_LBA) return 0;
+    if (lba >= ROOT_LBA) return 2;
+    return 1;
+}
+
+/* Were the writes since `from` done in the order a, then b, then c? */
+static int writes_in_order(uint32_t from, const int order[3])
+{
+    int pos = 0;
+    for (uint32_t i = from; i < fake_nwrites; i++) {
+        int reg = region(fake_write_log[i]);
+        while (pos < 3 && order[pos] != reg) pos++;
+        if (pos == 3) return 0;            /* went back to an earlier region */
+    }
+    return 1;
+}
+
+int main(void)
+{
+    /* report on the real stderr, mute everything the library prints */
+    rep = fdopen(dup(2), "w");
+    setvbuf(rep, NULL, _IONBF, 0);
+    if (!freopen("/dev/null", "w", stdout) || !freopen("/dev/null", "w", stderr)) return 2;
+
+    fake_blocks = IMG_BLOCKS;
+    fake_img = malloc((size_t)IMG_BLOCKS * 512);
+    uint8_t *base = malloc((size_t)IMG_BLOCKS * 512);
+    fat16_t fs;
+    fat16_check_t r;
+
+    /* 1. a fresh volume mounts and is clean */
+    mkfs(fake_img);
+    CHECK(mount(&fs) == 0, "mount fresh volume");
+    CHECK(fs.cluster_count == CLUSTERS, "cluster count %u", fs.cluster_count);
+    CHECK(check_clean(&fs, &r) && r.files == 0, "fresh volume clean");
+
+    /* 2. put: small, multi-cluster with long name, empty */
+    const char *hello = "Hallo, Karte!\n";
+    static char big[2000];
+    for (size_t i = 0; i < sizeof big; i++) big[i] = (char)('a' + i % 26);
+
+    CHECK(put_bytes(&fs, "hello.txt", hello, strlen(hello)) == 0, "put hello.txt");
+    uint32_t w0 = fake_nwrites;
+    CHECK(put_bytes(&fs, "Grüße vom Pi.txt", big, sizeof big) == 0, "put long name");
+    static const int create_order[3] = { 0, 1, 2 };         /* data, FAT, directory */
+    CHECK(writes_in_order(w0, create_order), "put writes data -> FAT -> directory");
+    CHECK(put_bytes(&fs, "EMPTY.TXT", "", 0) == 0, "put empty file");
+
+    CHECK(cat_equals(&fs, "hello.txt", hello, strlen(hello)), "read back hello.txt");
+    CHECK(cat_equals(&fs, "grüße vom pi.txt", big, sizeof big), "read back long-name file");
+    CHECK(cat_equals(&fs, "EMPTY.TXT", "", 0), "read back empty file");
+    CHECK(check_clean(&fs, &r), "clean after put");
+    CHECK(r.files == 3 && r.used_clusters == 1 + 4, "3 files, 5 clusters (got %u, %u)",
+          r.files, r.used_clusters);
+
+    /* 3. refusals must not write a single block */
+    w0 = fake_nwrites;
+    CHECK(put_bytes(&fs, "HELLO.TXT", "x", 1) != 0, "duplicate name refused (any case)");
+    CHECK(put_bytes(&fs, "bad:name.txt", "x", 1) != 0, "invalid name refused");
+    static char huge[3 * 1024 * 1024];                      /* more than 4200 * 512 */
+    CHECK(put_bytes(&fs, "huge.bin", huge, sizeof huge) != 0, "card full refused");
+    CHECK(fat16_rm(&fs, "nope.txt") != 0, "rm of missing file refused");
+    CHECK(fake_nwrites == w0, "refusals wrote %u blocks", fake_nwrites - w0);
+
+    memcpy(base, fake_img, (size_t)IMG_BLOCKS * 512);       /* snapshot for step 5 */
+
+    /* 4. rm: directory first, then FAT; clusters and all entries freed */
+    fat16_dirent_t d;
+    CHECK(fat16_find(&fs, "Grüße vom Pi.txt", &d) == 0 && d.nslots == 3, "long name uses 3 entries");
+    uint16_t first = d.first_cluster;
+    w0 = fake_nwrites;
+    CHECK(fat16_rm(&fs, "Grüße vom Pi.txt") == 0, "rm long-name file");
+    static const int delete_order[3] = { 2, 1, 0 };         /* directory, FAT */
+    CHECK(writes_in_order(w0, delete_order), "rm writes directory -> FAT");
+    for (int i = 0; i < d.nslots; i++)
+        CHECK(fake_img[(size_t)d.slots[i].lba * 512 + d.slots[i].off] == 0xE5,
+              "entry %d marked 0xE5", i);
+    for (uint16_t c = first; c < first + 4; c++) {
+        uint16_t v = 1;
+        fat16_next_cluster(&fs, c, &v);
+        CHECK(v == FAT16_FREE, "cluster %u freed", c);
+    }
+    CHECK(fat16_find(&fs, "Grüße vom Pi.txt", &d) != 0, "file is gone");
+    CHECK(check_clean(&fs, &r) && r.files == 2 && r.used_clusters == 1, "clean after rm");
+    CHECK(put_bytes(&fs, "again.txt", big, sizeof big) == 0 && check_clean(&fs, &r),
+          "freed space and entries can be reused");
+
+    /* 5. damage the volume on purpose; check must find exactly that.
+     *    In the snapshot: hello.txt = cluster 2, the long-name file = 3,4,5,6. */
+#define DAMAGE(what)  do { memcpy(fake_img, base, (size_t)IMG_BLOCKS * 512); what; mount(&fs); \
+                           fat16_check(&fs, &r, 0); } while (0)
+
+    DAMAGE(set_fat_both(100, 0xFFFF));
+    CHECK(r.lost_clusters == 1 && r.broken_chains == 0, "lost cluster found (%u)", r.lost_clusters);
+
+    DAMAGE(set_fat(1, 100, 0xFFFF));
+    CHECK(r.fat_mismatch == 1 && r.lost_clusters == 0, "FAT copies differ (%u)", r.fat_mismatch);
+
+    DAMAGE(set_fat_both(4, 0x0000));                        /* 3 -> 4 -> (free!) */
+    CHECK(r.broken_chains == 1 && r.lost_clusters == 2, "broken chain + 2 lost (%u, %u)",
+          r.broken_chains, r.lost_clusters);
+    CHECK(fat16_rm(&fs, "Grüße vom Pi.txt") != 0, "rm refuses a damaged chain");
+
+    DAMAGE(set_fat_both(2, 4));                             /* hello.txt runs into the other file */
+    CHECK(r.cross_linked == 1, "cross-link found (%u)", r.cross_linked);
+
+    DAMAGE(set_fat_both(6, 3));                             /* last cluster points to the first */
+    CHECK(r.broken_chains == 1, "loop found (%u)", r.broken_chains);
+
+    DAMAGE({
+        fat16_t f2; fat16_dirent_t h;
+        mount(&f2); fat16_find(&f2, "hello.txt", &h);
+        fat16_slot_t s = h.slots[h.nslots - 1];
+        w32(fake_img + (size_t)s.lba * 512 + s.off + 28, 5000);   /* size field */
+    });
+    CHECK(r.size_mismatch == 1, "size mismatch found (%u)", r.size_mismatch);
+
+    fprintf(rep, "%d checks, %d failed\n", checks, fails);
+    free(fake_img);
+    free(base);
+    return fails ? 1 : 0;
+}

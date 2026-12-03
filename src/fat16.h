@@ -29,12 +29,16 @@ typedef struct {
     uint32_t data_lba;          /* cluster 2 starts here                        */
     uint32_t cluster_count;
 
-    /* one-sector cache for FAT lookups (lesson 9) */
+    /* one-sector cache for FAT lookups (lesson 9), write-back (lesson 11) */
     uint32_t fat_cache_lba;     /* which FAT sector is in fat_cache, or UINT32_MAX */
+    int      fat_cache_dirty;   /* changed in memory, not yet on the card        */
     uint8_t  fat_cache[SD_BLOCK_SIZE];
 } fat16_t;
 
 #define FAT16_LFN_MAX 255     /* longest long file name, in UTF-16 units      */
+
+/* Where a 32-byte directory entry lives on the card (lessons 11, 12). */
+typedef struct { uint32_t lba; uint16_t off; } fat16_slot_t;
 
 /* One parsed 32-byte directory entry. */
 typedef struct {
@@ -45,7 +49,19 @@ typedef struct {
     uint32_t size;
     uint16_t date, time;        /* last write, packed DOS format                */
     int      deleted;
+    uint8_t      nslots;        /* entries on disk: LFN pieces + the 8.3 entry  */
+    fat16_slot_t slots[21];     /* ... and where they are (lesson 12)           */
 } fat16_dirent_t;
+
+/* Result of fat16_check (lesson 12). */
+typedef struct {
+    uint32_t files, dirs, used_clusters;
+    uint32_t fat_mismatch;      /* FAT entries that differ between the copies  */
+    uint32_t broken_chains;     /* chain hits a free/bad/invalid entry, or loops */
+    uint32_t cross_linked;      /* a cluster claimed by two files              */
+    uint32_t size_mismatch;     /* chain length doesn't fit the file size      */
+    uint32_t lost_clusters;     /* marked used, but no file owns them          */
+} fat16_check_t;
 
 #define FAT_ATTR_READONLY  0x01
 #define FAT_ATTR_HIDDEN    0x02
@@ -71,4 +87,15 @@ int      fat16_find(fat16_t *fs, const char *path, fat16_dirent_t *out);
 int      fat16_list(fat16_t *fs, const char *path, int show_deleted);
 int      fat16_cat(fat16_t *fs, const char *path, FILE *out);
 int      fat16_print_chain(fat16_t *fs, const char *path);
+
+/* lesson 11: create a new file `name` in directory `dir_path` with
+ * `size` bytes read from `in`. Refuses to overwrite an existing name. */
+int      fat16_put(fat16_t *fs, const char *dir_path, const char *name,
+                   FILE *in, uint32_t size);
+
+/* lesson 12 */
+int      fat16_rm(fat16_t *fs, const char *path);
+/* Read-only consistency check. Returns the number of problems (0 = clean),
+ * or -1 on a read error. print = 1 lists each problem on stdout. */
+int      fat16_check(fat16_t *fs, fat16_check_t *r, int print);
 #endif

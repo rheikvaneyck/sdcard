@@ -7,6 +7,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static void hexdump(const uint8_t *d, size_t n, uint32_t base)
 {
@@ -86,6 +88,11 @@ static void usage(const char *p)
         "  ls [path]         list a directory (-a: include deleted entries)\n"
         "  cat <path>        print a file, e.g. cat DATALOG.TXT\n"
         "  chain <path>      show the cluster chain of a file or directory\n"
+        "  put <file> [dir]  WRITES: copy a local file onto the card (default dir /)\n"
+        "  rm <path>         WRITES: delete a file\n"
+        "  check             check the file system for errors (read-only)\n"
+        "  dump <lba> <n>    copy n raw blocks to stdout (backup: > image.img)\n"
+        "  restore <lba>     WRITES: copy raw blocks from stdin to the card (< image.img)\n"
         "  writetest <lba>   WRITES to the card: pattern, verify, restore original\n"
         "numbers: decimal (128) or hex (0x80)\n", p);
     exit(2);
@@ -113,11 +120,32 @@ int main(int argc, char **argv)
     if (optind >= argc) usage(argv[0]);
     const char *cmd = argv[optind];
 
-    uint32_t lba = 0;
-    if (!strcmp(cmd, "read") || !strcmp(cmd, "writetest")) {
-        if (optind + 1 >= argc) usage(argv[0]);
-        if (parse_u32(argv[optind + 1], &lba) < 0) {
-            fprintf(stderr, "invalid block number: '%s'\n", argv[optind + 1]);
+    /* Numeric arguments are checked before the card is touched. */
+    uint32_t lba = 0, count = 0;
+    int nnum = !strcmp(cmd, "dump") ? 2
+             : (!strcmp(cmd, "read") || !strcmp(cmd, "writetest") ||
+                !strcmp(cmd, "restore")) ? 1 : 0;
+    for (int i = 0; i < nnum; i++) {
+        if (optind + 1 + i >= argc) usage(argv[0]);
+        const char *a = argv[optind + 1 + i];
+        if (parse_u32(a, i == 0 ? &lba : &count) < 0) {
+            fprintf(stderr, "invalid number: '%s'\n", a);
+            return 2;
+        }
+    }
+    if ((!strcmp(cmd, "put") || !strcmp(cmd, "rm")) && optind + 1 >= argc) usage(argv[0]);
+    if (!strcmp(cmd, "dump") && isatty(STDOUT_FILENO)) {
+        fprintf(stderr, "dump writes binary data: redirect it, e.g. > backup.img\n");
+        return 2;
+    }
+    if (!strcmp(cmd, "restore")) {
+        struct stat st;
+        if (isatty(STDIN_FILENO)) {
+            fprintf(stderr, "restore reads an image from stdin, e.g. < backup.img\n");
+            return 2;
+        }
+        if (fstat(STDIN_FILENO, &st) == 0 && S_ISREG(st.st_mode) && st.st_size % SD_BLOCK_SIZE) {
+            fprintf(stderr, "image size %lld is not a multiple of 512\n", (long long)st.st_size);
             return 2;
         }
     }
@@ -151,6 +179,49 @@ int main(int argc, char **argv)
             else if (!strcmp(cmd, "cat"))  rc = fat16_cat(&fs, path, stdout);
             else                           rc = fat16_print_chain(&fs, path);
         }
+    } else if (!strcmp(cmd, "put")) {
+        const char *local = argv[optind + 1];
+        const char *dir = optind + 2 < argc ? argv[optind + 2] : "/";
+        struct stat st;
+        FILE *in = fopen(local, "rb");
+        if (!in) {
+            perror(local);
+            rc = 1;
+        } else if (fstat(fileno(in), &st) < 0 || !S_ISREG(st.st_mode) ||
+                   (uint64_t)st.st_size > UINT32_MAX) {
+            fprintf(stderr, "%s: not a regular file below 4 GiB\n", local);
+            rc = 1;
+        } else {
+            const char *base = strrchr(local, '/');
+            base = base ? base + 1 : local;
+            fat16_t fs;
+            rc = fat16_mount(&fs, &sd);
+            if (!rc) rc = fat16_put(&fs, dir, base, in, (uint32_t)st.st_size);
+        }
+        if (in) fclose(in);
+    } else if (!strcmp(cmd, "rm") || !strcmp(cmd, "check")) {
+        fat16_t fs;
+        rc = fat16_mount(&fs, &sd);
+        if (!rc && !strcmp(cmd, "rm")) {
+            rc = fat16_rm(&fs, argv[optind + 1]);
+        } else if (!rc) {
+            fat16_check_t r;
+            rc = fat16_check(&fs, &r, 1) != 0;          /* problems or error -> exit 1 */
+        }
+    } else if (!strcmp(cmd, "dump")) {
+        for (uint32_t i = 0; i < count && !rc; i++) {
+            rc = sd_read_block(&sd, lba + i, buf);
+            if (!rc && fwrite(buf, 1, sizeof buf, stdout) != sizeof buf) rc = 1;
+        }
+        if (!rc) fprintf(stderr, "dumped %u blocks, LBA %u..%u\n", count, lba, lba + count - 1);
+    } else if (!strcmp(cmd, "restore")) {
+        uint32_t n = 0;
+        while (fread(buf, 1, sizeof buf, stdin) == sizeof buf) {
+            if ((rc = sd_write_block(&sd, lba + n, buf)) != 0) break;
+            n++;
+        }
+        fprintf(stderr, "restored %u blocks, LBA %u..%u%s\n", n, lba, lba + n - 1,
+                rc ? " (STOPPED by an error)" : "");
     } else if (!strcmp(cmd, "writetest")) {
         uint8_t orig[SD_BLOCK_SIZE], pat[SD_BLOCK_SIZE];
         for (int i = 0; i < SD_BLOCK_SIZE; i++) pat[i] = (uint8_t)(i * 7 + lba);

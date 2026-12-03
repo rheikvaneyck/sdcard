@@ -70,7 +70,7 @@ static void walk(uint8_t (*sec)[SD_BLOCK_SIZE], int nsec, struct seen *s)
     lfn_state_t lfn = {0};
     memset(s, 0, sizeof *s);
     for (int i = 0; i < nsec; i++)
-        if (walk_sector(&fs, sec[i], 0, &lfn, collect, s)) break;
+        if (walk_sector(&fs, sec[i], (uint32_t)i, 0, &lfn, collect, s)) break;
 }
 
 int main(void)
