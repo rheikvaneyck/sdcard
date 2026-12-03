@@ -20,6 +20,20 @@ int sd_read_block(sd_t *sd, uint32_t lba, uint8_t buf[SD_BLOCK_SIZE])
     return 0;
 }
 
+int sd_read_blocks(sd_t *sd, uint32_t lba, uint32_t n, uint8_t *buf)
+{
+    for (uint32_t i = 0; i < n; i++)
+        if (sd_read_block(sd, lba + i, buf + (size_t)i * SD_BLOCK_SIZE) < 0) return -1;
+    return 0;
+}
+
+int sd_write_blocks(sd_t *sd, uint32_t lba, uint32_t n, const uint8_t *buf)
+{
+    for (uint32_t i = 0; i < n; i++)                 /* logged block by block */
+        if (sd_write_block(sd, lba + i, buf + (size_t)i * SD_BLOCK_SIZE) < 0) return -1;
+    return 0;
+}
+
 int sd_write_block(sd_t *sd, uint32_t lba, const uint8_t buf[SD_BLOCK_SIZE])
 {
     (void)sd;

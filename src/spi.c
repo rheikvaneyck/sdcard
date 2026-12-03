@@ -5,10 +5,19 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <time.h>
 #include <unistd.h>
+
+static uint64_t now_ns(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
 
 int spi_open(spi_t *spi, const char *dev, uint32_t speed_hz)
 {
+    memset(spi, 0, sizeof *spi);
     spi->fd = open(dev, O_RDWR);
     if (spi->fd < 0) { perror(dev); return -1; }
 
@@ -55,7 +64,14 @@ int spi_xfer(spi_t *spi, const uint8_t *tx, uint8_t *rx, size_t len, bool keep_c
              * "leave CS asserted afterwards". */
             .cs_change     = (keep_cs || len > n) ? 1 : 0,
         };
-        if (ioctl(spi->fd, SPI_IOC_MESSAGE(1), &t) < 0) {
+        uint64_t t0 = now_ns();
+        int r = ioctl(spi->fd, SPI_IOC_MESSAGE(1), &t);
+        uint64_t dt = now_ns() - t0;
+        spi->n_ioctl++;
+        spi->n_bytes += n;
+        spi->ns_ioctl += dt;
+        if (n <= 16) { spi->n_small++; spi->ns_small += dt; }
+        if (r < 0) {
             perror("SPI_IOC_MESSAGE");
             return -1;
         }

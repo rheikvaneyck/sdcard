@@ -95,6 +95,10 @@ int      fat16_put(fat16_t *fs, const char *dir_path, const char *name,
 
 /* lesson 12 */
 int      fat16_rm(fat16_t *fs, const char *path);
+
+/* lesson 13: "a/b/new" creates directory "new" in "a/b"; rmdir needs it empty */
+int      fat16_mkdir(fat16_t *fs, const char *path);
+int      fat16_rmdir(fat16_t *fs, const char *path);
 /* Read-only consistency check. Returns the number of problems (0 = clean),
  * or -1 on a read error. print = 1 lists each problem on stdout. */
 int      fat16_check(fat16_t *fs, fat16_check_t *r, int print);

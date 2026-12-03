@@ -24,12 +24,13 @@ static int checks, fails;
         }                                                             \
     } while (0)
 
-/* --- a tiny FAT16 volume: 1 sector per cluster, 4200 clusters ------------ */
+/* --- a tiny FAT16 volume: 4200 clusters of g_spc sectors (1 or 4) ---------- */
+static uint32_t g_spc = 1;
 #define PART_LBA     8
 #define FAT_SECTORS  17                    /* (4200 + 2) * 2 bytes / 512, rounded up */
 #define ROOT_SECTORS 32                    /* 512 entries * 32 bytes / 512 */
 #define CLUSTERS     4200                  /* >= 4085, so it is FAT16 */
-#define PART_SECTORS (1 + 2 * FAT_SECTORS + ROOT_SECTORS + CLUSTERS)
+#define PART_SECTORS (1 + 2 * FAT_SECTORS + ROOT_SECTORS + CLUSTERS * g_spc)
 #define IMG_BLOCKS   (PART_LBA + PART_SECTORS)
 #define FAT1_LBA     (PART_LBA + 1)
 #define ROOT_LBA     (FAT1_LBA + 2 * FAT_SECTORS)
@@ -41,6 +42,13 @@ static void w32(uint8_t *p, uint32_t v) { w16(p, (uint16_t)v); w16(p + 2, (uint1
 static void mkfs(uint8_t *img)
 {
     memset(img, 0, (size_t)IMG_BLOCKS * 512);
+    /* A real card's free clusters hold old data, not zeros. Fill the data
+     * area with garbage so "forgot to clear a cluster" makes tests fail. */
+    uint32_t x = 2463534242u;                  /* xorshift32: random-looking, repeatable */
+    for (size_t i = (size_t)DATA_LBA * 512; i < (size_t)IMG_BLOCKS * 512; i++) {
+        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+        img[i] = (uint8_t)x;
+    }
 
     uint8_t *pe = img + 446;               /* MBR, partition 1 */
     pe[4] = 0x06;                          /* FAT16 */
@@ -52,7 +60,7 @@ static void mkfs(uint8_t *img)
     bs[0] = 0xEB; bs[1] = 0x3C; bs[2] = 0x90;
     memcpy(bs + 3, "SDTOOL  ", 8);
     w16(bs + 11, 512);                     /* bytes per sector */
-    bs[13] = 1;                            /* sectors per cluster */
+    bs[13] = (uint8_t)g_spc;               /* sectors per cluster */
     w16(bs + 14, 1);                       /* reserved sectors */
     bs[16] = 2;                            /* number of FATs */
     w16(bs + 17, ROOT_SECTORS * 16);       /* root entries */
@@ -84,12 +92,26 @@ static sd_t dummy_sd;
 
 static int mount(fat16_t *fs) { return fat16_mount(fs, &dummy_sd); }
 
-static int put_bytes(fat16_t *fs, const char *name, const void *data, size_t len)
+static int put_in(fat16_t *fs, const char *dir, const char *name, const void *data, size_t len)
 {
     FILE *in = fmemopen((void *)data, len ? len : 1, "rb");
-    int rc = fat16_put(fs, "/", name, in, (uint32_t)len);
+    int rc = fat16_put(fs, dir, name, in, (uint32_t)len);
     fclose(in);
     return rc;
+}
+static int put_bytes(fat16_t *fs, const char *name, const void *data, size_t len)
+{
+    return put_in(fs, "/", name, data, len);
+}
+
+static uint32_t chain_len(fat16_t *fs, uint16_t c)
+{
+    uint32_t n = 0;
+    while (c >= 2 && c < FAT16_EOC && n < 10000) {
+        n++;
+        if (fat16_next_cluster(fs, c, &c) < 0) break;
+    }
+    return n;
 }
 
 static int cat_equals(fat16_t *fs, const char *path, const void *data, size_t len)
@@ -225,6 +247,134 @@ int main(void)
         w32(fake_img + (size_t)s.lba * 512 + s.off + 28, 5000);   /* size field */
     });
     CHECK(r.size_mismatch == 1, "size mismatch found (%u)", r.size_mismatch);
+
+    /* 6. lesson 13: mkdir, rmdir, growing directories (fresh volume) */
+    mkfs(fake_img);
+    mount(&fs);
+    w0 = fake_nwrites;
+    CHECK(fat16_mkdir(&fs, "Messdaten 2026") == 0, "mkdir with long name");
+    CHECK(writes_in_order(w0, create_order), "mkdir writes data -> FAT -> directory");
+    fat16_dirent_t md, dot, dotdot, jan, jdd;
+    CHECK(fat16_find(&fs, "Messdaten 2026", &md) == 0 && (md.attr & FAT_ATTR_DIRECTORY),
+          "new directory found");
+    CHECK(fat16_find(&fs, "Messdaten 2026/.", &dot) == 0 && dot.first_cluster == md.first_cluster,
+          "'.' points to the directory itself");
+    CHECK(fat16_find(&fs, "Messdaten 2026/..", &dotdot) == 0 && dotdot.first_cluster == 0,
+          "'..' of a top-level directory is 0 (root)");
+    CHECK(fat16_mkdir(&fs, "messdaten 2026/Januar/") == 0, "nested mkdir (any case, trailing /)");
+    CHECK(fat16_find(&fs, "Messdaten 2026/Januar", &jan) == 0 &&
+          fat16_find(&fs, "Messdaten 2026/Januar/..", &jdd) == 0 &&
+          jdd.first_cluster == md.first_cluster, "nested '..' points to the parent");
+    w0 = fake_nwrites;
+    CHECK(fat16_mkdir(&fs, "Messdaten 2026") != 0, "duplicate mkdir refused");
+    CHECK(fat16_mkdir(&fs, "nope/x") != 0, "mkdir in a missing parent refused");
+    CHECK(fake_nwrites == w0, "refused mkdirs wrote nothing");
+
+    const char *csv = "zeit;wert\n1;42\n";
+    CHECK(put_in(&fs, "Messdaten 2026/Januar", "werte.csv", csv, strlen(csv)) == 0,
+          "put into nested directory");
+    CHECK(cat_equals(&fs, "Messdaten 2026/Januar/werte.csv", csv, strlen(csv)), "read it back");
+    CHECK(check_clean(&fs, &r) && r.dirs == 2 && r.files == 1, "clean: 2 dirs, 1 file");
+
+    /* growing: 1 sector per cluster = 16 entries. "Messdaten 2026" holds
+     * ".", "..", "Januar" (LFN + 8.3) = 4 slots. F01..F10 make 14: 2 left. */
+    char nm[32];
+    for (int i = 1; i <= 10; i++) {
+        snprintf(nm, sizeof nm, "F%02d.TXT", i);
+        put_in(&fs, "Messdaten 2026", nm, "x", 1);
+    }
+    CHECK(chain_len(&fs, md.first_cluster) == 1, "still 1 cluster with 14 entries");
+    w0 = fake_nwrites;
+    CHECK(put_in(&fs, "Messdaten 2026", "lange Datei 1.txt", "abc", 3) == 0,
+          "3-entry name with only 2 free slots");
+    CHECK(chain_len(&fs, md.first_cluster) == 2, "directory grew to 2 clusters");
+    fat16_dirent_t ld;
+    uint16_t c2 = 0;
+    fat16_next_cluster(&fs, md.first_cluster, &c2);
+    uint32_t grow_lba = fat16_cluster_lba(&fs, c2);
+    CHECK(fat16_find(&fs, "Messdaten 2026/lange Datei 1.txt", &ld) == 0 && ld.nslots == 3 &&
+          ld.slots[0].lba != grow_lba && ld.slots[2].lba == grow_lba,
+          "free slots at the end used first, 8.3 entry in the new cluster");
+    CHECK(cat_equals(&fs, "Messdaten 2026/lange Datei 1.txt", "abc", 3), "read it back");
+    int i_zero = -1, i_fat_first = -1, i_fat_last = -1, publish_last = 1;
+    for (uint32_t i = w0; i < fake_nwrites; i++) {
+        uint32_t l = fake_write_log[i];
+        if (l == grow_lba && i_zero < 0 && i_fat_first < 0) i_zero = (int)i;
+        if (l >= FAT1_LBA && l < ROOT_LBA) {
+            if (i_fat_first < 0) i_fat_first = (int)i;
+            i_fat_last = (int)i;
+        }
+    }
+    for (uint32_t i = (uint32_t)i_fat_last + 1; i < fake_nwrites; i++)
+        if (fake_write_log[i] != ld.slots[0].lba && fake_write_log[i] != grow_lba) publish_last = 0;
+    CHECK(i_zero >= 0 && i_zero < i_fat_first && publish_last,
+          "growth order: zero new cluster -> FAT -> entries");
+    CHECK(check_clean(&fs, &r) && r.files == 12 && r.dirs == 2, "clean after growing");
+
+    FILE *imgf = fopen("build/test_fs.img", "wb");          /* for an independent check */
+    if (imgf) { fwrite(fake_img, 512, IMG_BLOCKS, imgf); fclose(imgf); }
+
+    /* the root directory has a fixed size: 512 - 3 used = 509 more entries */
+    int made = 0;
+    for (;;) {
+        snprintf(nm, sizeof nm, "R%03d.TXT", made);
+        w0 = fake_nwrites;
+        if (put_bytes(&fs, nm, "", 0) != 0 || made > 600) break;
+        made++;
+    }
+    CHECK(made == 509, "root holds 509 more entries (got %d)", made);
+    CHECK(fake_nwrites == w0, "full root: nothing written");
+
+    /* rmdir */
+    w0 = fake_nwrites;
+    CHECK(fat16_rmdir(&fs, "Messdaten 2026/Januar") != 0, "rmdir refuses a non-empty directory");
+    CHECK(fat16_rm(&fs, "Messdaten 2026/Januar") != 0, "rm refuses a directory");
+    CHECK(fat16_rmdir(&fs, "Messdaten 2026/Januar/werte.csv") != 0, "rmdir refuses a file");
+    CHECK(fat16_rmdir(&fs, "/") != 0, "rmdir refuses the root");
+    CHECK(fat16_rmdir(&fs, "Messdaten 2026/Januar/..") != 0, "rmdir refuses '..'");
+    CHECK(fake_nwrites == w0, "refused removals wrote nothing");
+
+    CHECK(fat16_rm(&fs, "Messdaten 2026/Januar/werte.csv") == 0, "rm the file inside");
+    w0 = fake_nwrites;
+    CHECK(fat16_rmdir(&fs, "Messdaten 2026/Januar") == 0, "rmdir the now empty directory");
+    /* Januar's entry lives in its PARENT's cluster (data area), so the
+     * region test can't be used: check against the entry's own sectors. */
+    int seen_fat = 0, order_ok = 1;
+    for (uint32_t i = w0; i < fake_nwrites; i++) {
+        uint32_t l = fake_write_log[i];
+        int is_fat = l >= FAT1_LBA && l < ROOT_LBA, is_entry = 0;
+        for (int k = 0; k < jan.nslots; k++) if (l == jan.slots[k].lba) is_entry = 1;
+        if (is_fat) seen_fat = 1;
+        else if (!is_entry || seen_fat) order_ok = 0;   /* only entries, and only before the FAT */
+    }
+    CHECK(order_ok && seen_fat, "rmdir writes directory entry -> FAT");
+    uint16_t v = 1;
+    fat16_next_cluster(&fs, jan.first_cluster, &v);
+    CHECK(v == FAT16_FREE && fat16_find(&fs, "Messdaten 2026/Januar", &d) != 0,
+          "its cluster is free and it is gone");
+    for (int i = 1; i <= 10; i++) {
+        snprintf(nm, sizeof nm, "Messdaten 2026/F%02d.TXT", i);
+        fat16_rm(&fs, nm);
+    }
+    fat16_rm(&fs, "Messdaten 2026/lange Datei 1.txt");
+    CHECK(fat16_rmdir(&fs, "Messdaten 2026") == 0, "rmdir a grown directory");
+    CHECK(check_clean(&fs, &r) && r.dirs == 0 && r.used_clusters == 0,
+          "clean, nothing used (dirs %u, used %u)", r.dirs, r.used_clusters);
+
+    /* 7. 4-sector clusters: a new directory cluster must be zeroed BEYOND its
+     *    first sector, or old data appears as entries once sector 0 is full. */
+    g_spc = 4;
+    fake_blocks = IMG_BLOCKS;
+    fake_img = realloc(fake_img, (size_t)IMG_BLOCKS * 512);
+    mkfs(fake_img);
+    CHECK(mount(&fs) == 0 && fs.sectors_per_cluster == 4, "mount 4-sector-cluster volume");
+    CHECK(fat16_mkdir(&fs, "D") == 0, "mkdir D");
+    for (int i = 0; i < 20; i++) {                  /* 2 + 20 entries > 16 per sector */
+        snprintf(nm, sizeof nm, "G%02d.TXT", i);
+        put_in(&fs, "D", nm, "y", 1);
+    }
+    CHECK(check_clean(&fs, &r) && r.files == 20 && r.dirs == 1,
+          "20 files spill into sector 2 of the cluster (files %u)", r.files);
 
     fprintf(rep, "%d checks, %d failed\n", checks, fails);
     free(fake_img);

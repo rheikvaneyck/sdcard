@@ -7,6 +7,10 @@
 typedef struct {
     int      fd;
     uint32_t speed_hz;
+
+    /* statistics (lesson 14): every SPI_IOC_MESSAGE is one system call */
+    uint64_t n_ioctl, n_bytes, ns_ioctl;      /* all transfers            */
+    uint64_t n_small, ns_small;               /* transfers of <= 16 bytes */
 } spi_t;
 
 int  spi_open(spi_t *spi, const char *dev, uint32_t speed_hz);

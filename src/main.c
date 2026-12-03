@@ -7,7 +7,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 static void hexdump(const uint8_t *d, size_t n, uint32_t base)
@@ -76,6 +78,138 @@ static int parse_u32(const char *s, uint32_t *out)
     return 0;
 }
 
+/* ---- lesson 14: measuring ---------------------------------------------- */
+
+static double now_s(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+static double cpu_s(struct timeval tv) { return (double)tv.tv_sec + (double)tv.tv_usec / 1e6; }
+
+/* Read n blocks one way and print one line of results. Read-only.
+ * mode 0: CMD17 per block, mode 1: CMD18 with 64 blocks per command. */
+static int bench_one(sd_t *sd, spi_t *spi, uint32_t lba, uint32_t n, int mode, const char *label)
+{
+    static uint8_t buf[64 * SD_BLOCK_SIZE];
+    spi_t s0 = *spi;
+    sd_t  d0 = *sd;
+    struct rusage r0, r1;
+    getrusage(RUSAGE_SELF, &r0);
+    double t0 = now_s();
+
+    for (uint32_t i = 0; i < n; ) {
+        uint32_t m = mode == 1 ? (n - i < 64 ? n - i : 64) : 1;
+        if ((mode == 1 ? sd_read_blocks(sd, lba + i, m, buf)
+                       : sd_read_block(sd, lba + i, buf)) < 0) return -1;
+        i += m;
+    }
+
+    double t = now_s() - t0;
+    getrusage(RUSAGE_SELF, &r1);
+    double io  = (double)(spi->n_ioctl - s0.n_ioctl);
+    double cpu = cpu_s(r1.ru_utime) - cpu_s(r0.ru_utime) + cpu_s(r1.ru_stime) - cpu_s(r0.ru_stime);
+    printf("%-28s %6.0f KB/s  %7.0f us  %6.1f  %7.1f  %5.0f %%\n", label, n * 0.512 / t,
+           t / n * 1e6, io / n, (double)(sd->n_token_polls - d0.n_token_polls) / n, cpu / t * 100);
+    return 0;
+}
+
+static int bench_read(sd_t *sd, spi_t *spi, uint32_t lba, uint32_t n)
+{
+    printf("reading %u blocks from LBA %u, SPI clock %.1f MHz (requested)\n\n",
+           n, lba, spi->speed_hz / 1e6);
+    printf("%-28s %11s  %10s  %6s  %7s  %7s\n", "method", "speed", "per block",
+           "calls", "polled", "CPU");
+    printf("%-28s %11s  %10s  %6s  %7s  %7s\n", "", "", "", "/block", "bytes", "busy");
+    uint8_t keep = sd->poll_chunk;
+    int rc = 0;
+    sd->poll_chunk = 1;
+    rc |= bench_one(sd, spi, lba, n, 0, "CMD17, poll 1 byte");
+    sd->poll_chunk = 64;
+    rc |= bench_one(sd, spi, lba, n, 0, "CMD17, poll 64 bytes");
+    rc |= bench_one(sd, spi, lba, n, 1, "CMD18, 64 blocks/command");
+    sd->poll_chunk = keep;
+    return rc;
+}
+
+/* ---- lesson 15: write speed --------------------------------------------
+ * wbench writes ONLY to LBA 16..111: inside the unused gap between the MBR
+ * (LBA 0) and the partition (LBA 128), and restores the original content. */
+#define WB_LBA    16
+#define WB_N      96
+#define WB_ROUNDS 4
+
+static int wbench_one(sd_t *sd, spi_t *spi, int method, uint8_t seed, const char *label)
+{
+    static uint8_t pat[WB_N * SD_BLOCK_SIZE], back[WB_N * SD_BLOCK_SIZE];
+    for (size_t i = 0; i < sizeof pat; i++) pat[i] = (uint8_t)(i * 13 + seed + i / 512);
+
+    spi_t s0 = *spi;
+    sd_t  d0 = *sd;
+    double t0 = now_s();
+    for (int r = 0; r < WB_ROUNDS; r++) {
+        if (method == 0) {                              /* CMD24 per block */
+            for (uint32_t i = 0; i < WB_N; i++)
+                if (sd_write_block(sd, WB_LBA + i, pat + (size_t)i * SD_BLOCK_SIZE) < 0) return -1;
+        } else {                                        /* CMD25, with/without ACMD23 */
+            sd->pre_erase = (method == 2);
+            int rc = sd_write_blocks(sd, WB_LBA, WB_N, pat);
+            sd->pre_erase = 0;
+            if (rc < 0) return -1;
+        }
+    }
+    double t = now_s() - t0;
+    double nb = WB_N * WB_ROUNDS;
+    int ok = sd_read_blocks(sd, WB_LBA, WB_N, back) == 0 && !memcmp(back, pat, sizeof pat);
+    printf("%-30s %6.0f KB/s  %7.0f us  %6.1f  %7.1f   %s\n", label, nb * 0.512 / t, t / nb * 1e6,
+           (double)(spi->n_ioctl - s0.n_ioctl) / nb,
+           (double)(sd->n_busy_polls - d0.n_busy_polls) / nb, ok ? "verified" : "MISMATCH");
+    return ok ? 0 : -1;
+}
+
+static int wbench(sd_t *sd, spi_t *spi)
+{
+    static uint8_t orig[WB_N * SD_BLOCK_SIZE], back[WB_N * SD_BLOCK_SIZE];
+    if (sd_read_blocks(sd, WB_LBA, WB_N, orig) < 0) return -1;     /* save first */
+
+    printf("writing LBA %u..%u (unused gap before the partition), %d rounds per method\n",
+           WB_LBA, WB_LBA + WB_N - 1, WB_ROUNDS);
+    printf("SPI clock %.1f MHz (requested), card CRC check (CMD59): %s\n\n",
+           spi->speed_hz / 1e6, sd->crc_on ? "on" : "OFF");
+    printf("%-30s %11s  %10s  %6s  %7s   %s\n", "method", "speed", "per block", "calls",
+           "busy", "read back");
+    printf("%-30s %11s  %10s  %6s  %7s\n", "", "", "", "/block", "bytes");
+    int rc = 0;
+    rc |= wbench_one(sd, spi, 0, 1, "CMD24, 1 block per command");
+    rc |= wbench_one(sd, spi, 1, 2, "CMD25, 96 blocks per command");
+    rc |= wbench_one(sd, spi, 2, 3, "CMD25 + ACMD23 pre-erase");
+
+    if (sd->crc_on) {                       /* a block with a wrong CRC must be refused */
+        uint8_t before[SD_BLOCK_SIZE], blk[SD_BLOCK_SIZE], now[SD_BLOCK_SIZE];
+        memset(blk, 0x5A, sizeof blk);
+        int rd = sd_read_block(sd, WB_LBA, before);
+        printf("\nsending one block with a WRONG CRC (an error message is expected):\n");
+        fflush(stdout);
+        sd->test_bad_crc = 1;
+        int wrc = sd_write_block(sd, WB_LBA, blk);
+        sd->test_bad_crc = 0;
+        int changed = rd || sd_read_block(sd, WB_LBA, now) || memcmp(now, before, sizeof now);
+        printf("wrong CRC: %s, block %s\n", wrc ? "rejected" : "ACCEPTED",
+               changed ? "CHANGED" : "unchanged");
+        if (!wrc || changed) rc = -1;
+    }
+
+    if (sd_write_blocks(sd, WB_LBA, WB_N, orig) < 0 ||
+        sd_read_blocks(sd, WB_LBA, WB_N, back) < 0 || memcmp(back, orig, sizeof orig)) {
+        fprintf(stderr, "RESTORE OF LBA %u..%u FAILED\n", WB_LBA, WB_LBA + WB_N - 1);
+        return -1;
+    }
+    printf("original content of LBA %u..%u restored and verified\n", WB_LBA, WB_LBA + WB_N - 1);
+    return rc;
+}
+
 static void usage(const char *p)
 {
     fprintf(stderr,
@@ -90,9 +224,13 @@ static void usage(const char *p)
         "  chain <path>      show the cluster chain of a file or directory\n"
         "  put <file> [dir]  WRITES: copy a local file onto the card (default dir /)\n"
         "  rm <path>         WRITES: delete a file\n"
+        "  mkdir <path>      WRITES: create a directory, e.g. mkdir LOGS/2026\n"
+        "  rmdir <path>      WRITES: remove an empty directory\n"
         "  check             check the file system for errors (read-only)\n"
         "  dump <lba> <n>    copy n raw blocks to stdout (backup: > image.img)\n"
         "  restore <lba>     WRITES: copy raw blocks from stdin to the card (< image.img)\n"
+        "  bench <lba> <n>   measure reading n blocks (read-only)\n"
+        "  wbench            measure writing (only LBA 16..111, restored afterwards)\n"
         "  writetest <lba>   WRITES to the card: pattern, verify, restore original\n"
         "numbers: decimal (128) or hex (0x80)\n", p);
     exit(2);
@@ -122,7 +260,7 @@ int main(int argc, char **argv)
 
     /* Numeric arguments are checked before the card is touched. */
     uint32_t lba = 0, count = 0;
-    int nnum = !strcmp(cmd, "dump") ? 2
+    int nnum = (!strcmp(cmd, "dump") || !strcmp(cmd, "bench")) ? 2
              : (!strcmp(cmd, "read") || !strcmp(cmd, "writetest") ||
                 !strcmp(cmd, "restore")) ? 1 : 0;
     for (int i = 0; i < nnum; i++) {
@@ -133,7 +271,8 @@ int main(int argc, char **argv)
             return 2;
         }
     }
-    if ((!strcmp(cmd, "put") || !strcmp(cmd, "rm")) && optind + 1 >= argc) usage(argv[0]);
+    if ((!strcmp(cmd, "put") || !strcmp(cmd, "rm") || !strcmp(cmd, "mkdir") ||
+         !strcmp(cmd, "rmdir")) && optind + 1 >= argc) usage(argv[0]);
     if (!strcmp(cmd, "dump") && isatty(STDOUT_FILENO)) {
         fprintf(stderr, "dump writes binary data: redirect it, e.g. > backup.img\n");
         return 2;
@@ -199,26 +338,46 @@ int main(int argc, char **argv)
             if (!rc) rc = fat16_put(&fs, dir, base, in, (uint32_t)st.st_size);
         }
         if (in) fclose(in);
-    } else if (!strcmp(cmd, "rm") || !strcmp(cmd, "check")) {
+    } else if (!strcmp(cmd, "rm") || !strcmp(cmd, "check") ||
+               !strcmp(cmd, "mkdir") || !strcmp(cmd, "rmdir")) {
         fat16_t fs;
         rc = fat16_mount(&fs, &sd);
         if (!rc && !strcmp(cmd, "rm")) {
             rc = fat16_rm(&fs, argv[optind + 1]);
+        } else if (!rc && !strcmp(cmd, "mkdir")) {
+            rc = fat16_mkdir(&fs, argv[optind + 1]);
+        } else if (!rc && !strcmp(cmd, "rmdir")) {
+            rc = fat16_rmdir(&fs, argv[optind + 1]);
         } else if (!rc) {
             fat16_check_t r;
             rc = fat16_check(&fs, &r, 1) != 0;          /* problems or error -> exit 1 */
         }
+    } else if (!strcmp(cmd, "wbench")) {
+        rc = wbench(&sd, &spi);
+    } else if (!strcmp(cmd, "bench")) {
+        rc = bench_read(&sd, &spi, lba, count);
     } else if (!strcmp(cmd, "dump")) {
-        for (uint32_t i = 0; i < count && !rc; i++) {
-            rc = sd_read_block(&sd, lba + i, buf);
-            if (!rc && fwrite(buf, 1, sizeof buf, stdout) != sizeof buf) rc = 1;
+        static uint8_t big[64 * SD_BLOCK_SIZE];            /* 64 blocks per CMD18 */
+        for (uint32_t i = 0; i < count && !rc; ) {
+            uint32_t m = count - i < 64 ? count - i : 64;
+            rc = sd_read_blocks(&sd, lba + i, m, big);
+            if (!rc && fwrite(big, SD_BLOCK_SIZE, m, stdout) != m) rc = 1;
+            i += m;
         }
         if (!rc) fprintf(stderr, "dumped %u blocks, LBA %u..%u\n", count, lba, lba + count - 1);
     } else if (!strcmp(cmd, "restore")) {
+        static uint8_t big[64 * SD_BLOCK_SIZE];            /* 64 blocks per CMD25 */
         uint32_t n = 0;
-        while (fread(buf, 1, sizeof buf, stdin) == sizeof buf) {
-            if ((rc = sd_write_block(&sd, lba + n, buf)) != 0) break;
-            n++;
+        size_t got;
+        while ((got = fread(big, 1, sizeof big, stdin)) > 0) {
+            if (got % SD_BLOCK_SIZE) {
+                fprintf(stderr, "input is not a multiple of 512 bytes\n");
+                rc = 1;
+                break;
+            }
+            uint32_t m = (uint32_t)(got / SD_BLOCK_SIZE);
+            if ((rc = sd_write_blocks(&sd, lba + n, m, big)) != 0) break;
+            n += m;
         }
         fprintf(stderr, "restored %u blocks, LBA %u..%u%s\n", n, lba, lba + n - 1,
                 rc ? " (STOPPED by an error)" : "");

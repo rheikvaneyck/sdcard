@@ -4,10 +4,10 @@ Raw SD-card access in SPI mode via the Linux `spidev` driver. No external librar
 
 ## Layout
 - `src/spi.c|h`  thin wrapper over `/dev/spidevX.Y` ioctls (chip-select control)
-- `src/sd.c|h`   SD protocol: init sequence, CID/CSD, single-block read/write, CRC7/CRC16
-- `src/fat16.c|h` FAT16: mount, FAT chains, paths, long file names, ls / cat / chain, put, rm, check (fsck)
+- `src/sd.c|h`   SD protocol: init sequence, CID/CSD, single/multi-block read (CMD17/18) and write (CMD24/25), CRC7/CRC16, CMD59 CRC checking, CMD13 status
+- `src/fat16.c|h` FAT16: mount, FAT chains, paths, long file names, ls / cat / chain, put, rm, mkdir, rmdir, check (fsck)
 - `tests/test_lfn.c` unit tests for long-name decoding (`make test`, no card needed)
-- `tests/test_fs.c` put/rm/check on a RAM disk (`tests/fake_sd.c` replaces the SD driver)
+- `tests/test_fs.c` put/rm/mkdir/rmdir/check on a RAM disk (`tests/fake_sd.c` replaces the SD driver)
 - `src/main.c`   `sdtool` CLI
 
 ## Wiring — current breadboard setup: SPI1, CS on GPIO17
@@ -76,6 +76,9 @@ Enabled in /boot/firmware/config.txt with `dtoverlay=spi1-1cs,cs0_pin=17` → `/
     ./build/sdtool chain DATALOG.TXT  # its cluster chain in the FAT
     ./build/sdtool ls "System Volume Information"   # long names work in paths
     make test                       # unit tests
+    ./build/sdtool bench 0 2048     # read speed: CMD17 vs CMD18 (read-only)
+    ./build/sdtool wbench           # write speed: CMD24 vs CMD25 (writes ONLY LBA 16..111, restored)
+    ./build/sdtool -s 25000000 dump 0 4096 > img   # reads at the card's 25 MHz maximum
     ./build/sdtool -d /dev/spidev0.1 -s 4000000 info
 
 ## Writing (changes the card!)
@@ -83,6 +86,8 @@ Enabled in /boot/firmware/config.txt with `dtoverlay=spi1-1cs,cs0_pin=17` → `/
     ./build/sdtool put notes.txt              # copy a local file to /
     ./build/sdtool put notes.txt SYSTEM~1     # ... or into a directory
     ./build/sdtool rm notes.txt               # delete a file
+    ./build/sdtool mkdir LOGS/2026            # create a directory (parent must exist)
+    ./build/sdtool rmdir LOGS/2026            # remove an EMPTY directory
     ./build/sdtool check                      # fsck-style consistency check (read-only)
     ./build/sdtool restore 0 < backup/card-lba0-4095.img     # roll back
 

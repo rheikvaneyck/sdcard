@@ -15,10 +15,29 @@ typedef struct {
     uint8_t   csd[16];
     uint64_t  capacity_bytes;
     int       verbose;
+
+    /* receive buffer (lesson 14): bytes already clocked in, not yet used */
+    uint8_t   rx[64];
+    uint8_t   rx_pos, rx_len;
+    uint8_t   poll_chunk;       /* bytes per poll while waiting for a token (1..64) */
+
+    /* writing (lesson 15) */
+    uint8_t   crc_on;           /* CMD59 accepted: the card checks our CRCs     */
+    uint8_t   pre_erase;        /* 1: ACMD23 before multi-block writes. Off by
+                                   default: no reliable gain measured (lesson 15) */
+    uint8_t   test_bad_crc;     /* test hook: send ONE data block with a wrong CRC */
+
+    /* statistics (lesson 14) */
+    uint64_t  n_token_polls;    /* bytes polled while waiting for a data token */
+    uint64_t  n_busy_polls;     /* bytes polled while the card was busy        */
 } sd_t;
 
 int  sd_init(sd_t *sd, spi_t *spi, uint32_t fast_hz);
 int  sd_read_block(sd_t *sd, uint32_t lba, uint8_t buf[SD_BLOCK_SIZE]);
+/* n consecutive blocks with ONE command (CMD18), buf holds n * 512 bytes */
+int  sd_read_blocks(sd_t *sd, uint32_t lba, uint32_t n, uint8_t *buf);
 int  sd_write_block(sd_t *sd, uint32_t lba, const uint8_t buf[SD_BLOCK_SIZE]);
+/* n consecutive blocks with ONE command (CMD25), buf holds n * 512 bytes */
+int  sd_write_blocks(sd_t *sd, uint32_t lba, uint32_t n, const uint8_t *buf);
 const char *sd_type_name(sd_type_t t);
 #endif
