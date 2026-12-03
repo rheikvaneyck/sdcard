@@ -7,6 +7,7 @@ Raw SD-card access in SPI mode via the Linux `spidev` driver. No external librar
 - `src/hal_linux.c|h` hal.h on Linux: spidev ioctls, clock_gettime, localtime
 - `src/sd.c|h`   SD protocol: init sequence, CID/CSD, single/multi-block read (CMD17/18) and write (CMD24/25), CRC7/CRC16, CMD59 CRC checking, CMD13 status
 - `src/fat16.c|h` FAT16: mount, FAT chains, paths, long file names, ls / cat / chain, put, append, rm, mkdir, rmdir, check (fsck)
+- `src/logbuf.c|h` buffered line logging: whole lines, flush when full or too old (lesson 19)
 - `tests/test_lfn.c` unit tests for long-name decoding (`make test`, no card needed)
 - `tests/test_fs.c` put/append/rm/mkdir/rmdir/check on a RAM disk, incl. crash injection (`tests/fake_sd.c` replaces the SD driver)
 - `src/main.c`   `sdtool` CLI
@@ -42,7 +43,8 @@ The same `src/sd.c` and `src/fat16.c`, with `pico/hal_pico.c` instead of `hal_li
     python3 pico_term.py --bootsel                 # 1200 baud -> bootloader
     sudo mount /dev/sda1 /mnt/rp2 && sudo cp build/sdpico.uf2 /mnt/rp2/ && sudo umount /mnt/rp2
     python3 pico_term.py "ltcbi"                    # commands over /dev/ttyACM0
-    # or interactively: screen /dev/ttyACM0  (keys i l t c b v h; writing: w a L)
+    # or interactively: screen /dev/ttyACM0  (keys i l t c b v h; writing: w a U L R)
+    # U/L: 100 readings unbuffered/buffered with block-write counts; R: logger until a key
 
 ## Wiring on the Pi (lessons 1-16): SPI1, CS on GPIO17
 Enabled in /boot/firmware/config.txt with `dtoverlay=spi1-1cs,cs0_pin=17` → `/dev/spidev1.0` (default device of sdtool).

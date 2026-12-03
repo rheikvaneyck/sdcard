@@ -148,19 +148,41 @@ enum { STK_SZ = 256 * 1024 };
 static uint8_t g_stk[STK_SZ] __attribute__((aligned(64)));
 struct job { int (*fn)(void); int rc; size_t used; };
 
+/* The real stack pointer (lesson 19: not the address of a local variable). */
+static inline uintptr_t current_sp(void)
+{
+    uintptr_t sp;
+#if defined(__aarch64__) || defined(__arm__)
+    __asm volatile("mov %0, sp" : "=r"(sp));
+#elif defined(__x86_64__)
+    __asm volatile("mov %%rsp, %0" : "=r"(sp));
+#else
+    sp = (uintptr_t)__builtin_frame_address(0);
+#endif
+    return sp;
+}
+
+/* Repaint everything below the CURRENT stack pointer: the thread library ran
+ * helpers at this depth before calling us. noinline + no calls while painting,
+ * so no live frame lies in the painted area (lesson 19). */
+static uintptr_t __attribute__((noinline)) paint_below_sp(void)
+{
+    uintptr_t sp = current_sp();
+    volatile uint8_t *p = g_stk;
+    for (uintptr_t i = 0; i < sp - 64 - (uintptr_t)g_stk; i++) p[i] = 0xA5;
+    return sp;
+}
+
 /* Measure INSIDE the thread, right after fn returns: the thread library's
  * own exit code may reach deeper than a small fn and would hide it. */
 static void *job_thunk(void *p)
 {
     struct job *j = p;
-    volatile uint8_t top;                           /* fn's frames start below this */
-    /* The thread library ran helpers at this depth BEFORE calling us: repaint
-     * everything below our own frame (512 bytes of margin) so only fn counts. */
-    memset(g_stk, 0xA5, (size_t)((const uint8_t *)&top - g_stk) - 512);
+    uintptr_t sp = paint_below_sp();
     j->rc = j->fn();
     size_t i = 0;
     while (i < STK_SZ && g_stk[i] == 0xA5) i++;     /* the stack grows down */
-    j->used = (size_t)((const uint8_t *)&top - (g_stk + i));
+    j->used = (size_t)(sp - (uintptr_t)(g_stk + i));
     return NULL;
 }
 

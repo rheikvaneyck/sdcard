@@ -30,19 +30,42 @@ static int     mounted;
 static uint8_t check_work[65536 / 8];            /* enough bitmap for any FAT16 volume */
 static uint8_t big[64 * SD_BLOCK_SIZE];          /* benchmark buffer, 32 KB */
 
+/* A HardFault (crash) on either core is recorded here, and core 0 reports
+ * it: the CPU pushed r0-r3, r12, LR, PC, xPSR, so frame[6] is the faulting
+ * PC (lesson 19: that is how the stack-painting bug was found). */
+static volatile uint32_t fault_core, fault_pc, fault_r0;
+
+void __attribute__((used)) hardfault_c(uint32_t *frame)
+{
+    fault_pc = frame[6];
+    fault_r0 = frame[0];
+    fault_core = 1 + get_core_num();
+    for (;;) tight_loop_contents();
+}
+
+void __attribute__((naked)) isr_hardfault(void)
+{
+    __asm volatile("mrs r0, msp\n"
+                   "ldr r1, =hardfault_c\n"
+                   "bx r1\n");
+}
+
 /* core 1 runs on this stack: 32 KB instead of the SDK's 2 KB default */
 static uint32_t core1_stack[8192];
 
 /* ---- stack painting on the target (lesson 16, now on real hardware) ---- */
 
-/* Addresses are computed as integers (uintptr_t): pointer arithmetic that
- * leaves the object it points into is undefined behaviour in C (lesson 18). */
-static uintptr_t paint_below_here(void)
+/* Paint the UNUSED part of core 1's stack: everything below the current
+ * stack pointer (lesson 19). Three rules, learnt the hard way:
+ *  - read the real SP register, not the address of a local variable;
+ *  - never inline: the caller's frame must lie entirely above our SP;
+ *  - call nothing while painting: a callee's frame would lie below SP. */
+static uintptr_t __attribute__((noinline)) paint_below_here(void)
 {
-    volatile uint8_t here;
-    uintptr_t sp = (uintptr_t)&here;
-    uintptr_t bottom = (uintptr_t)core1_stack;
-    memset(core1_stack, 0xA5, sp - 128 - bottom);          /* leave our own frame alone */
+    uintptr_t sp;
+    __asm volatile("mov %0, sp" : "=r"(sp));
+    uintptr_t words = (sp - 64 - (uintptr_t)core1_stack) / 4;   /* 64 bytes margin */
+    for (uintptr_t i = 0; i < words; i++) core1_stack[i] = 0xA5A5A5A5u;
     return sp;
 }
 
@@ -229,21 +252,12 @@ static void help(void)
 
 static void core1_main(void)
 {
-    volatile uint8_t probe;
-    printf("[dbg] core 1 running: stack %p..%p, sp ~%p\n", (void *)core1_stack,
-           (void *)(core1_stack + 8192), (void *)&probe);
     adc_init();
     adc_set_temp_sensor_enabled(true);
     adc_select_input(4);                                   /* input 4 = temperature sensor */
 
     spi_pico_init(&spi, spi0, PIN_MISO, PIN_CS, PIN_SCK, PIN_MOSI, 400000);
-    printf("[dbg] spi ok, painting\n");
     uintptr_t sp = paint_below_here();
-    printf("[dbg] before fprintf(stderr)\n");
-    fprintf(stderr, "[dbg] this went to stderr\n");
-    printf("[dbg] after fprintf(stderr)\n");
-    printf("[dbg] painted, sd_init\n");
-    sd.verbose = 1;
     int rc = sd_init(&sd, &spi, FAST_HZ);
     if (rc < 0) {
         printf("sd_init failed at %.1f MHz, retrying at 4 MHz\n", FAST_HZ / 1e6);
@@ -297,5 +311,14 @@ int main(void)
     /* Core 1 does all the work, on our 32 KB stack. Core 0 only keeps
      * USB alive (its interrupts run here). */
     multicore_launch_core1_with_stack(core1_main, core1_stack, sizeof core1_stack);
-    for (;;) sleep_ms(1000);
+    for (int reported = 0;; ) {                            /* core 0: watch for crashes */
+        sleep_ms(1000);
+        if (fault_core && !reported) {
+            printf("\n*** HardFault on core %lu at pc 0x%08lx (r0 0x%08lx)\n"
+                   "*** look it up: arm-none-eabi-addr2line -f -e build/sdpico.elf 0x%08lx\n",
+                   (unsigned long)fault_core - 1, (unsigned long)fault_pc,
+                   (unsigned long)fault_r0, (unsigned long)fault_pc);
+            reported = 1;
+        }
+    }
 }
