@@ -6,9 +6,9 @@ Raw SD-card access in SPI mode via the Linux `spidev` driver. No external librar
 - `src/hal.h`    the platform interface: SPI transfer/speed/idle clocks, milliseconds, DOS time
 - `src/hal_linux.c|h` hal.h on Linux: spidev ioctls, clock_gettime, localtime
 - `src/sd.c|h`   SD protocol: init sequence, CID/CSD, single/multi-block read (CMD17/18) and write (CMD24/25), CRC7/CRC16, CMD59 CRC checking, CMD13 status
-- `src/fat16.c|h` FAT16: mount, FAT chains, paths, long file names, ls / cat / chain, put, rm, mkdir, rmdir, check (fsck)
+- `src/fat16.c|h` FAT16: mount, FAT chains, paths, long file names, ls / cat / chain, put, append, rm, mkdir, rmdir, check (fsck)
 - `tests/test_lfn.c` unit tests for long-name decoding (`make test`, no card needed)
-- `tests/test_fs.c` put/rm/mkdir/rmdir/check on a RAM disk (`tests/fake_sd.c` replaces the SD driver)
+- `tests/test_fs.c` put/append/rm/mkdir/rmdir/check on a RAM disk, incl. crash injection (`tests/fake_sd.c` replaces the SD driver)
 - `src/main.c`   `sdtool` CLI
 
 ## Portability (lesson 16)
@@ -38,10 +38,11 @@ The same `src/sd.c` and `src/fat16.c`, with `pico/hal_pico.c` instead of `hal_li
 
     export PICO_SDK_PATH=~/pico/pico-sdk            # SDK 2.3.1
     cd pico && cmake -S . -B build && cmake --build build -j4
-    # flash: hold BOOTSEL, plug into the Pi, then
+    # flash: hold BOOTSEL and plug into the Pi -- or, if sdpico already runs:
+    python3 pico_term.py --bootsel                 # 1200 baud -> bootloader
     sudo mount /dev/sda1 /mnt/rp2 && sudo cp build/sdpico.uf2 /mnt/rp2/ && sudo umount /mnt/rp2
     python3 pico_term.py "ltcbi"                    # commands over /dev/ttyACM0
-    # or interactively: screen /dev/ttyACM0  (keys i l t c b w h)
+    # or interactively: screen /dev/ttyACM0  (keys i l t c b v h; writing: w a L)
 
 ## Wiring on the Pi (lessons 1-16): SPI1, CS on GPIO17
 Enabled in /boot/firmware/config.txt with `dtoverlay=spi1-1cs,cs0_pin=17` → `/dev/spidev1.0` (default device of sdtool).
@@ -118,6 +119,7 @@ Enabled in /boot/firmware/config.txt with `dtoverlay=spi1-1cs,cs0_pin=17` → `/
     ./build/sdtool dump 0 4096 > backup/card-lba0-4095.img   # backup first
     ./build/sdtool put notes.txt              # copy a local file to /
     ./build/sdtool put notes.txt SYSTEM~1     # ... or into a directory
+    ./build/sdtool append more.txt notes.txt  # add more.txt's bytes to the end of notes.txt
     ./build/sdtool rm notes.txt               # delete a file
     ./build/sdtool mkdir LOGS/2026            # create a directory (parent must exist)
     ./build/sdtool rmdir LOGS/2026            # remove an EMPTY directory

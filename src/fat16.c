@@ -476,14 +476,14 @@ int fat16_find(fat16_t *fs, const char *path, fat16_dirent_t *out)
         size_t len = strcspn(p, "/");                  /* length of this component */
 
         if (!(out->attr & FAT_ATTR_DIRECTORY)) {
-            fprintf(stderr, "%s: not a directory\n", out->name);
+            if (!fs->quiet) fprintf(stderr, "%s: not a directory\n", out->name);
             return -1;
         }
         uint16_t dir = out->first_cluster;             /* read it before *out changes */
         struct find_ctx f = { p, len, out, 0 };
         if (walk_dir(fs, dir, 0, find_visit, &f) < 0) return -1;
         if (!f.found) {
-            fprintf(stderr, "%.*s: not found\n", (int)len, p);
+            if (!fs->quiet) fprintf(stderr, "%.*s: not found\n", (int)len, p);
             return -1;
         }
         p += len;
@@ -1043,29 +1043,52 @@ static int create_object(fat16_t *fs, const fat16_dirent_t *dir, const char *nam
 
 struct put_ctx { fat16_read_fn rd; void *rctx; uint32_t left; };
 
-/* One cluster of file data, read through the caller's function and
- * written in pieces of fs->io (lesson 16). */
+static int short_input(void)
+{
+    fprintf(stderr, "input ended early (file changed while copying?)\n");
+    return -1;
+}
+
+/* Write the next n bytes from the reader into cluster c, starting `off`
+ * bytes into the cluster (lesson 18: append starts in the MIDDLE of a
+ * cluster). If off is inside a sector, that sector is read first, so the
+ * file's existing bytes before off stay exactly as they are. */
+static int write_into_cluster(fat16_t *fs, uint16_t c, uint32_t off, uint32_t n,
+                              struct put_ctx *p)
+{
+    uint32_t lba = fat16_cluster_lba(fs, c) + off / SD_BLOCK_SIZE;
+    uint32_t so  = off % SD_BLOCK_SIZE;
+    if (so != 0 && n > 0) {                                /* a partly used sector */
+        uint32_t m = n < SD_BLOCK_SIZE - so ? n : SD_BLOCK_SIZE - so;
+        if (sd_read_block(fs->sd, lba, fs->io) < 0) return -1;
+        memset(fs->io + so, 0, SD_BLOCK_SIZE - so);        /* old slack -> zeros */
+        if (p->rd(p->rctx, fs->io + so, m) != m) return short_input();
+        if (sd_write_block(fs->sd, lba, fs->io) < 0) return -1;
+        lba++;
+        n -= m;
+        p->left -= m;
+    }
+    for (uint32_t done = 0; done < n; ) {                  /* whole sectors (lesson 16) */
+        uint32_t k = n - done;
+        if (k > sizeof fs->io) k = sizeof fs->io;
+        uint32_t nsec = (k + SD_BLOCK_SIZE - 1) / SD_BLOCK_SIZE;
+        memset(fs->io + (size_t)(nsec - 1) * SD_BLOCK_SIZE, 0, SD_BLOCK_SIZE); /* pad */
+        if (p->rd(p->rctx, fs->io, k) != k) return short_input();
+        if (sd_write_blocks(fs->sd, lba + done / SD_BLOCK_SIZE, nsec, fs->io) < 0) return -1;
+        done += k;
+    }
+    p->left -= n;
+    return 0;
+}
+
+/* One cluster of a NEW file (lesson 11): from its start. */
 static int fill_from_reader(fat16_t *fs, uint32_t idx, uint16_t cluster, void *ctx)
 {
     (void)idx;
     struct put_ctx *p = ctx;
     uint32_t cluster_bytes = (uint32_t)fs->sectors_per_cluster * SD_BLOCK_SIZE;
-    uint32_t in_cluster = p->left < cluster_bytes ? p->left : cluster_bytes;
-    uint32_t lba = fat16_cluster_lba(fs, cluster);
-    for (uint32_t done = 0; done < in_cluster; ) {
-        uint32_t n = in_cluster - done;
-        if (n > sizeof fs->io) n = sizeof fs->io;
-        uint32_t nsec = (n + SD_BLOCK_SIZE - 1) / SD_BLOCK_SIZE;
-        memset(fs->io + (size_t)(nsec - 1) * SD_BLOCK_SIZE, 0, SD_BLOCK_SIZE); /* pad */
-        if (p->rd(p->rctx, fs->io, n) != n) {
-            fprintf(stderr, "input ended early (file changed while copying?)\n");
-            return -1;
-        }
-        if (sd_write_blocks(fs->sd, lba + done / SD_BLOCK_SIZE, nsec, fs->io) < 0) return -1;
-        done += n;
-    }
-    p->left -= in_cluster;
-    return 0;
+    return write_into_cluster(fs, cluster, 0,
+                              p->left < cluster_bytes ? p->left : cluster_bytes, p);
 }
 
 int fat16_put(fat16_t *fs, const char *dir_path, const char *name,
@@ -1443,4 +1466,142 @@ int fat16_rmdir(fat16_t *fs, const char *path)
         return -1;
     }
     return remove_object(fs, &d, path, "directory ");
+}
+
+/* ======================================================================
+ * Lesson 18: appending
+ * ====================================================================== */
+
+/* The cluster at position `keep` (1 = the first) of a chain; 0 if shorter. */
+static int chain_at(fat16_t *fs, uint16_t first, uint32_t keep, uint16_t *out)
+{
+    uint16_t c = first;
+    for (uint32_t i = 1; i < keep; i++)
+        if (chain_next(fs, &c) <= 0) return -1;
+    *out = c;
+    return 0;
+}
+
+/* Cut a chain after `keep` clusters and free the rest: the pointer first
+ * (new end of chain), then the targets (lesson 12's order). Used to roll
+ * back an append that a power cut stopped before it was published. */
+static int trim_chain(fat16_t *fs, uint16_t first, uint32_t keep, uint32_t total)
+{
+    uint16_t c, next;
+    if (chain_at(fs, first, keep, &c) < 0 || fat16_next_cluster(fs, c, &next) < 0) return -1;
+    if (fat_set(fs, c, 0xFFFF) < 0) return -1;              /* new end */
+    for (uint32_t i = keep; i < total; i++) {               /* free the rest */
+        uint16_t after;
+        if (fat16_next_cluster(fs, next, &after) < 0 || fat_set(fs, next, FAT16_FREE) < 0)
+            return -1;
+        next = after;
+    }
+    return fat_flush(fs);
+}
+
+/* Rewrite the 8.3 entry with a new first cluster, size and date: ONE
+ * sector write, and the moment the appended bytes become part of the file. */
+static int publish_size(fat16_t *fs, const fat16_dirent_t *f, uint16_t first, uint32_t size)
+{
+    fat16_slot_t s = f->slots[f->nslots - 1];
+    if (sd_read_block(fs->sd, s.lba, fs->io) < 0) return -1;
+    uint8_t *e = fs->io + s.off;
+    if (le16(e + 26) != f->first_cluster || le32(e + 28) != f->size) {
+        fprintf(stderr, "directory entry changed unexpectedly, not updated\n");
+        return -1;
+    }
+    uint16_t date, tm;
+    dos_now(&date, &tm);
+    put16(e + 18, date);                /* last access */
+    put16(e + 22, tm);                  /* last write  */
+    put16(e + 24, date);
+    put16(e + 26, first);
+    put32(e + 28, size);
+    e[11] |= FAT_ATTR_ARCHIVE;          /* "changed since the last backup" */
+    return sd_write_block(fs->sd, s.lba, fs->io);
+}
+
+int fat16_append(fat16_t *fs, const char *path, fat16_read_fn rd, void *rctx, uint32_t n)
+{
+    /* 1. Check, before touching anything. */
+    fat16_dirent_t f;
+    if (fat16_find(fs, path, &f) < 0) return -1;
+    if (f.nslots == 0 || (f.attr & (FAT_ATTR_DIRECTORY | FAT_ATTR_VOLUME_ID))) {
+        fprintf(stderr, "%s: not a file\n", path);
+        return -1;
+    }
+    if (f.attr & FAT_ATTR_READONLY) {
+        fprintf(stderr, "%s: read-only\n", path);
+        return -1;
+    }
+    if (n == 0) return 0;
+    if ((uint64_t)f.size + n > UINT32_MAX) {
+        fprintf(stderr, "%s: would grow beyond 4 GiB, the FAT size limit\n", path);
+        return -1;
+    }
+
+    uint32_t cb   = (uint32_t)fs->sectors_per_cluster * SD_BLOCK_SIZE;
+    uint32_t have = (uint32_t)(((uint64_t)f.size + cb - 1) / cb);   /* what the size needs */
+    uint32_t chain_n = 0;
+    if (f.first_cluster != 0 && validate_chain(fs, f.first_cluster, &chain_n) < 0) {
+        fprintf(stderr, "%s: cluster chain is damaged (run 'check')\n", path);
+        return -1;
+    }
+    if (chain_n < have) {               /* data missing: that is real damage */
+        fprintf(stderr, "%s: chain shorter than the size (run 'check')\n", path);
+        return -1;
+    }
+    if (chain_n > have) {               /* an earlier append was cut off before step 3c */
+        if (have == 0 || trim_chain(fs, f.first_cluster, have, chain_n) < 0) {
+            fprintf(stderr, "%s: chain longer than the size and can't be trimmed\n", path);
+            return -1;
+        }
+        printf("rolled back an unfinished append: freed %" PRIu32 " cluster%s\n",
+               chain_n - have, chain_n - have == 1 ? "" : "s");
+    }
+    uint16_t last = 0;
+    if (have > 0 && chain_at(fs, f.first_cluster, have, &last) < 0) return -1;
+
+    /* 2. Plan: how many new clusters, and are they free? */
+    uint32_t newsize = f.size + n;
+    uint32_t need    = (uint32_t)(((uint64_t)newsize + cb - 1) / cb);
+    uint32_t extra   = need - have;
+    if (extra > 0 && count_free(fs, extra) < 0) return -1;
+
+    /* 3. Write: data -> FAT -> size. Until 3c, every reader sees the OLD file. */
+    struct put_ctx p = { rd, rctx, n };
+    int rc = 0;
+    uint32_t tail = f.size % cb;                           /* 3a. data: the unused end */
+    if (have > 0 && tail != 0)                             /*     of the last cluster, */
+        rc = write_into_cluster(fs, last, tail, n < cb - tail ? n : cb - tail, &p);
+    uint16_t c = 1, first_new = 0;                         /*     then new clusters    */
+    for (uint32_t i = 0; i < extra && !rc; i++) {
+        rc = next_free(fs, c, &c);
+        if (!rc && i == 0) first_new = c;
+        if (!rc) rc = write_into_cluster(fs, c, 0, p.left < cb ? p.left : cb, &p);
+    }
+    uint16_t prev = 0;                                     /* 3b. FAT: the new chain, */
+    c = 1;
+    for (uint32_t i = 0; i < extra && !rc; i++) {
+        rc = next_free(fs, c, &c);
+        if (!rc && i == 0 && c != first_new) {
+            fprintf(stderr, "internal error: free clusters changed during append\n");
+            rc = -1;
+        }
+        if (!rc) rc = fat_set(fs, c, 0xFFFF);
+        if (!rc && i > 0) rc = fat_set(fs, prev, c);
+        prev = c;
+    }
+    if (!rc && extra > 0 && last != 0)                     /*     then hook it onto */
+        rc = fat_set(fs, last, first_new);                 /*     the old last cluster */
+    if (!rc) rc = fat_flush(fs);
+    if (!rc)                                               /* 3c. publish the new size */
+        rc = publish_size(fs, &f, f.first_cluster ? f.first_cluster : first_new, newsize);
+
+    if (!rc)
+        printf("appended %" PRIu32 " bytes to '%s': now %" PRIu32 " bytes, %" PRIu32
+               " new cluster%s\n", n, path, newsize, extra, extra == 1 ? "" : "s");
+    else
+        fprintf(stderr, "append FAILED part-way: the file keeps its old size\n");
+    return rc;
 }

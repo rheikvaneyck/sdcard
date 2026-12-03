@@ -156,7 +156,9 @@ static uint8_t send_cmd(sd_t *sd, uint8_t cmd, uint32_t arg)
     };
     frame[5] = (uint8_t)((crc7(frame, 5) << 1) | 1);
     rx_drop(sd);                            /* read-ahead is from BEFORE the command */
+    if (sd->verbose) printf("[dbg] send_cmd %u: frame\n", cmd);
     spi_xfer(sd->spi, frame, NULL, sizeof frame, true);
+    if (sd->verbose) printf("[dbg] send_cmd %u: frame sent\n", cmd);
 
     if (cmd == CMD12) rx_byte(sd, 1);       /* skip stuff byte */
 
@@ -229,8 +231,11 @@ int sd_init(sd_t *sd, spi_t *spi, uint32_t fast_hz)
     if (sd->poll_chunk == 0) sd->poll_chunk = 64;
 
     /* 1. Power-up: >= 74 clocks at <= 400 kHz with CS high. */
+    printf("[dbg] sd_init: set speed\n");
     spi_set_speed(spi, 400000);
+    printf("[dbg] sd_init: idle clocks\n");
     spi_clock_idle(spi, 10);
+    printf("[dbg] sd_init: CMD0 loop\n");
 
     /* 2. CMD0 -> enter SPI mode, expect "idle". */
     uint8_t r1 = 0xFF;
@@ -386,6 +391,7 @@ static int send_data_block(sd_t *sd, uint8_t token, const uint8_t *buf)
         fprintf(stderr, "write busy timeout\n");
         return -1;
     }
+    sd->n_blocks_written++;
     return 0;
 }
 

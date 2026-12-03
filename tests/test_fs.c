@@ -6,6 +6,7 @@
  * - then files are created, deleted and the volume is deliberately damaged.
  */
 #include "../src/fat16.h"
+#include "../src/logbuf.h"
 #include "fake_sd.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -212,6 +213,56 @@ static int writes_in_order(uint32_t from, const int order[3])
         if (pos == 3) return 0;            /* went back to an earlier region */
     }
     return 1;
+}
+
+/* ---- lesson 18 ---------------------------------------------------------- */
+static int append_bytes(fat16_t *fs, const char *path, const void *data, size_t len)
+{
+    FILE *in = fmemopen((void *)data, len ? len : 1, "rb");
+    int rc = fat16_append(fs, path, file_read, in, (uint32_t)len);
+    fclose(in);
+    return rc;
+}
+
+static char g_pat[2000];                 /* test data */
+static char g_old[4096], g_new[4096];    /* log.csv before / after the crash-tested append */
+static size_t g_old_len, g_new_len;
+
+/* The three operations that are crash-tested. */
+static void crash_op(fat16_t *fs, int kind)
+{
+    if (kind == 0) put_bytes(fs, "neu.bin", g_pat, 1500);
+    if (kind == 1) append_bytes(fs, "log.csv", g_pat, 700);
+    if (kind == 2) fat16_rm(fs, "log.csv");
+}
+
+/* ---- lesson 19 ---------------------------------------------------------- */
+/* Read a whole file into dst; returns its size, or -1 if it doesn't exist. */
+static long cat_into(fat16_t *fs, const char *path, char *dst, size_t cap)
+{
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *out = open_memstream(&buf, &sz);
+    int rc = fat16_cat(fs, path, file_write, out);
+    fclose(out);
+    long n = (rc == 0 && sz <= cap) ? (long)sz : -1;
+    if (n > 0) memcpy(dst, buf, sz);
+    free(buf);
+    return n;
+}
+
+/* How often was the most-written sector written in log entries [from, to)? */
+static uint32_t hottest(uint32_t from, uint32_t to)
+{
+    static uint32_t lba[512], cnt[512];
+    uint32_t nu = 0, best = 0;
+    for (uint32_t i = from; i < to && i < 8192; i++) {
+        uint32_t k = 0;
+        while (k < nu && lba[k] != fake_write_log[i]) k++;
+        if (k == nu && nu < 512) { lba[nu] = fake_write_log[i]; cnt[nu++] = 0; }
+        if (k < nu && ++cnt[k] > best) best = cnt[k];
+    }
+    return best;
 }
 
 int main(void)
@@ -464,6 +515,240 @@ int main(void)
         CHECK(src == 0, "%s succeeded under stack measurement", ops[i].name);
     }
     fprintf(rep, "  %-16s %6zu\n", "WORST", worst);
+
+    /* 9. lesson 18: append (fresh volume, 1 sector per cluster) */
+    g_spc = 1;
+    fake_blocks = IMG_BLOCKS;
+    mkfs(fake_img);
+    mount(&fs);
+    for (size_t i = 0; i < sizeof g_pat; i++) g_pat[i] = (char)('A' + i % 23);
+    static char exp[4096];
+    size_t el = 0;
+#define EXPECT_ADD(p, n) do { memcpy(exp + el, (p), (n)); el += (n); } while (0)
+
+    CHECK(put_bytes(&fs, "log.csv", "header\n", 7) == 0, "create log.csv");
+    EXPECT_ADD("header\n", 7);
+    w0 = fake_nwrites;
+    CHECK(append_bytes(&fs, "log.csv", g_pat, 10) == 0, "append 10 bytes into the same sector");
+    EXPECT_ADD(g_pat, 10);
+    CHECK(cat_equals(&fs, "log.csv", exp, el), "content after the first append");
+    CHECK(writes_in_order(w0, create_order), "small append: data -> directory");
+    w0 = fake_nwrites;
+    CHECK(append_bytes(&fs, "log.csv", g_pat, 1200) == 0, "append 1200 bytes: tail + 2 new clusters");
+    EXPECT_ADD(g_pat, 1200);
+    CHECK(writes_in_order(w0, create_order), "big append: data -> FAT -> directory");
+    fat16_dirent_t lg;
+    CHECK(fat16_find(&fs, "log.csv", &lg) == 0 && lg.size == 1217 &&
+          chain_len(&fs, lg.first_cluster) == 3, "1217 bytes in 3 clusters");
+    CHECK(append_bytes(&fs, "log.csv", g_pat, 319) == 0, "append exactly to a cluster boundary");
+    EXPECT_ADD(g_pat, 319);
+    CHECK(fat16_find(&fs, "log.csv", &lg) == 0 && lg.size == 1536 &&
+          chain_len(&fs, lg.first_cluster) == 3, "1536 bytes still 3 clusters");
+    CHECK(append_bytes(&fs, "log.csv", g_pat + 7, 1) == 0, "append 1 byte after the boundary");
+    EXPECT_ADD(g_pat + 7, 1);
+    CHECK(fat16_find(&fs, "log.csv", &lg) == 0 && chain_len(&fs, lg.first_cluster) == 4,
+          "a 4th cluster for 1 byte");
+    CHECK(cat_equals(&fs, "log.csv", exp, el), "full content after 5 appends");
+
+    CHECK(put_bytes(&fs, "EMPTY.TXT", "", 0) == 0 && append_bytes(&fs, "EMPTY.TXT", "12345", 5) == 0 &&
+          cat_equals(&fs, "EMPTY.TXT", "12345", 5), "append to an empty file (gets its first cluster)");
+    CHECK(fat16_mkdir(&fs, "Messdaten 2026") == 0 &&
+          put_in(&fs, "Messdaten 2026", "Tageswerte März.csv", "a\n", 2) == 0 &&
+          append_bytes(&fs, "messdaten 2026/tageswerte märz.csv", "b\n", 2) == 0 &&
+          cat_equals(&fs, "Messdaten 2026/Tageswerte März.csv", "a\nb\n", 4),
+          "append to a long-named file in a subdirectory");
+    w0 = fake_nwrites;
+    CHECK(append_bytes(&fs, "Messdaten 2026", "x", 1) != 0, "append to a directory refused");
+    CHECK(append_bytes(&fs, "nope.txt", "x", 1) != 0, "append to a missing file refused");
+    CHECK(append_bytes(&fs, "log.csv", "", 0) == 0, "append of 0 bytes does nothing");
+    CHECK(fake_nwrites == w0, "refusals wrote nothing");
+    CHECK(check_clean(&fs, &r), "clean after all appends");
+
+    FILE *af = fopen("build/test_append.img", "wb");        /* for the kernel check */
+    if (af) { fwrite(fake_img, 512, IMG_BLOCKS, af); fclose(af); }
+    af = fopen("build/expect_log.csv", "wb");
+    if (af) { fwrite(exp, 1, el, af); fclose(af); }
+
+    /* 10. crash injection: "lose power" after every single write of an operation */
+    memcpy(base, fake_img, (size_t)IMG_BLOCKS * 512);
+    memcpy(g_old, exp, el);
+    g_old_len = el;
+    memcpy(g_new, exp, el);
+    memcpy(g_new + el, g_pat, 700);
+    g_new_len = el + 700;
+    static const char *op_name[] = { "put", "append", "rm" };
+    for (int kind = 0; kind < 3; kind++) {
+        memcpy(fake_img, base, (size_t)IMG_BLOCKS * 512);   /* count an undisturbed run */
+        mount(&fs);
+        uint32_t before = fake_nwrites;
+        crash_op(&fs, kind);
+        uint32_t total = fake_nwrites - before;
+        int all_safe = 1, rolled_back = 0;
+        for (uint32_t cut = 0; cut <= total; cut++) {
+            memcpy(fake_img, base, (size_t)IMG_BLOCKS * 512);
+            mount(&fs);
+            fake_fail_after = (int32_t)cut;                   /* power fails after `cut` writes */
+            crash_op(&fs, kind);
+            fake_fail_after = -1;
+            mount(&fs);                                       /* "reboot": nothing cached */
+            run_check(&fs, &r);
+            int fs_ok = r.cross_linked == 0 && r.broken_chains == 0;
+            int file_ok = 0;
+            if (kind == 0)
+                file_ok = fat16_find(&fs, "neu.bin", &d) != 0 || cat_equals(&fs, "neu.bin", g_pat, 1500);
+            if (kind == 2)
+                file_ok = fat16_find(&fs, "log.csv", &d) != 0 || cat_equals(&fs, "log.csv", g_old, g_old_len);
+            if (kind == 1) {
+                int was_old = cat_equals(&fs, "log.csv", g_old, g_old_len);
+                file_ok = was_old || cat_equals(&fs, "log.csv", g_new, g_new_len);
+                if (was_old) {                                /* the append is simply retried */
+                    if (r.size_mismatch) rolled_back++;
+                    file_ok = append_bytes(&fs, "log.csv", g_pat, 700) == 0 &&
+                              cat_equals(&fs, "log.csv", g_new, g_new_len) &&
+                              run_check(&fs, &r) >= 0 && r.size_mismatch == 0 &&
+                              r.cross_linked == 0 && r.broken_chains == 0;
+                }
+            }
+            if (!fs_ok || !file_ok) {
+                all_safe = 0;
+                fprintf(rep, "  %s: power cut after %u of %u writes: fs_ok %d file_ok %d\n",
+                        op_name[kind], cut, total, fs_ok, file_ok);
+            }
+        }
+        fprintf(rep, "crash injection: %-6s %2u writes, %2u power cuts, all safe: %s%s\n",
+                op_name[kind], total, total + 1, all_safe ? "yes" : "NO",
+                kind == 1 ? (rolled_back ? " (unfinished append rolled back)" : "") : "");
+        CHECK(all_safe, "%s survives a power cut after any of its %u writes", op_name[kind], total);
+        if (kind == 1) CHECK(rolled_back > 0, "the roll-back path was exercised (%d)", rolled_back);
+    }
+
+    /* 11. lesson 19: buffered logging */
+    g_spc = 1;
+    fake_blocks = IMG_BLOCKS;
+    mkfs(fake_img);
+    mount(&fs);
+    fake_nwrites = 0;                                   /* the write log restarts here */
+    static char lx[32768];                              /* expected file content */
+    static size_t lx_at[1001];                          /* its length after header + i lines */
+    const char *hdr = "n;value\n";
+    size_t lxn = strlen(hdr);
+    memcpy(lx, hdr, lxn);
+    lx_at[0] = lxn;
+    char ln[32];
+    for (int i = 0; i < 1000; i++) {
+        snprintf(ln, sizeof ln, "%d;%d\n", i, (i * 37) % 1000);
+        memcpy(lx + lxn, ln, strlen(ln));
+        lxn += strlen(ln);
+        lx_at[i + 1] = lxn;
+    }
+
+    /* A: one append per line (lesson 18) */
+    CHECK(put_bytes(&fs, "a.csv", hdr, strlen(hdr)) == 0, "create a.csv");
+    uint32_t wa = fake_nwrites;
+    for (int i = 0; i < 1000; i++) {
+        snprintf(ln, sizeof ln, "%d;%d\n", i, (i * 37) % 1000);
+        append_bytes(&fs, "a.csv", ln, strlen(ln));
+    }
+    uint32_t wA = fake_nwrites - wa, hotA = hottest(wa, fake_nwrites);
+    CHECK(cat_equals(&fs, "a.csv", lx, lxn), "unbuffered: content of 1000 lines");
+
+    /* B: buffered, flush only when full */
+    static logbuf_t lb;
+    uint32_t wb = fake_nwrites;
+    CHECK(logbuf_open(&lb, &fs, "b.csv", hdr, 0) == 0, "logbuf_open creates b.csv");
+    for (int i = 0; i < 1000; i++) {
+        snprintf(ln, sizeof ln, "%d;%d\n", i, (i * 37) % 1000);
+        logbuf_line(&lb, ln, (uint32_t)i * 100);
+    }
+    CHECK(logbuf_flush(&lb) == 0, "final flush");
+    uint32_t wB = fake_nwrites - wb, hotB = hottest(wb, fake_nwrites);
+    CHECK(cat_equals(&fs, "b.csv", lx, lxn), "buffered: identical content");
+    CHECK(wB * 10 < wA, "buffering cuts block writes more than 10x (%u vs %u)", wB, wA);
+    fprintf(rep, "1000 lines (%zu bytes): unbuffered %u block writes (%.2f/line, hottest sector %ux),\n"
+                 "                        buffered %u (%.2f/line, hottest %ux), %u flushes\n",
+            lxn, wA, wA / 1000.0, hotA, wB, wB / 1000.0, hotB, lb.flushes);
+
+    /* C: age limit, one line per second, nothing may wait 5 s; also across the wraparound */
+    static const uint32_t t0s[2] = { 0, 0xFFFFC000u };  /* the second run wraps after 16 s */
+    for (int run = 0; run < 2; run++) {
+        int age_ok = 1;
+        CHECK(logbuf_open(&lb, &fs, run ? "d.csv" : "c.csv", hdr, 5000) == 0, "open age-limited log");
+        for (uint32_t i = 0; i < 60; i++) {
+            uint32_t now = t0s[run] + i * 1000;
+            snprintf(ln, sizeof ln, "%u;%u\n", i, now);
+            logbuf_line(&lb, ln, now);
+            if (lb.len > 0 && now - lb.first_ms >= 5000) age_ok = 0;
+        }
+        CHECK(age_ok, "%s: no line waits 5 s or longer in RAM", run ? "wrapping clock" : "clock");
+        CHECK(lb.flushes == 10, "%s: a flush every 6 lines (%u flushes)",
+              run ? "wrapping clock" : "clock", lb.flushes);
+        logbuf_flush(&lb);
+    }
+
+    /* D: crash injection: the file must always end with a whole line, be a
+     *    prefix of what was logged, and lose at most one buffer. */
+    memcpy(base, fake_img, (size_t)IMG_BLOCKS * 512);
+    mount(&fs);
+    uint32_t we = fake_nwrites;
+    logbuf_open(&lb, &fs, "e.csv", hdr, 0);
+    for (int i = 0; i < 300; i++) {
+        snprintf(ln, sizeof ln, "%d;%d\n", i, (i * 37) % 1000);
+        logbuf_line(&lb, ln, 0);
+    }
+    logbuf_flush(&lb);
+    uint32_t total = fake_nwrites - we;
+    int crash_ok = 1;
+    size_t worst_loss = 0;
+    static char got[32768];
+    for (uint32_t cut = 0; cut <= total; cut++) {
+        memcpy(fake_img, base, (size_t)IMG_BLOCKS * 512);
+        mount(&fs);
+        fake_fail_after = (int32_t)cut;
+        size_t given = 0;                               /* bytes handed to the logger */
+        if (logbuf_open(&lb, &fs, "e.csv", hdr, 0) == 0) {
+            given = strlen(hdr);
+            for (int i = 0; i < 300; i++) {             /* a power cut stops the program */
+                snprintf(ln, sizeof ln, "%d;%d\n", i, (i * 37) % 1000);
+                given += strlen(ln);
+                if (logbuf_line(&lb, ln, 0) < 0) break;
+            }
+            if (given == lx_at[300]) logbuf_flush(&lb);
+        }
+        fake_fail_after = -1;
+        mount(&fs);
+        long n = cat_into(&fs, "e.csv", got, sizeof got);
+        size_t have = n < 0 ? 0 : (size_t)n;
+        int whole = 0;                                  /* ends exactly after a line? */
+        for (int i = 0; i <= 300; i++) if (lx_at[i] == have) whole = 1;
+        int prefix = memcmp(got, lx, have) == 0;
+        size_t loss = given > have ? given - have : 0;
+        if (loss > worst_loss) worst_loss = loss;
+        run_check(&fs, &r);
+        if (!(have == 0 || (whole && prefix)) || loss > LOGBUF_SIZE + 16 ||
+            r.cross_linked || r.broken_chains) {
+            crash_ok = 0;
+            fprintf(rep, "  logger: power cut after %u of %u writes: %zu bytes, whole %d, prefix %d, loss %zu\n",
+                    cut, total, have, whole, prefix, loss);
+        }
+    }
+    /* E: a temporary card error must not lose anything: the data waits in RAM */
+    mount(&fs);
+    CHECK(logbuf_open(&lb, &fs, "f.csv", hdr, 0) == 0, "open f.csv");
+    for (int i = 0; i < 20; i++) {
+        snprintf(ln, sizeof ln, "%d;%d\n", i, (i * 37) % 1000);
+        logbuf_line(&lb, ln, 0);
+    }
+    size_t waiting = lb.len;
+    fake_fail_after = 0;                                /* the card refuses every write */
+    int f1 = logbuf_flush(&lb);
+    fake_fail_after = -1;                               /* ... and works again */
+    CHECK(f1 < 0 && lb.len == waiting, "failed flush keeps its %zu bytes in RAM", waiting);
+    CHECK(logbuf_flush(&lb) == 0 && cat_equals(&fs, "f.csv", lx, lx_at[20]),
+          "the retry writes all 20 lines");
+
+    fprintf(rep, "crash injection: logger %u writes, %u power cuts, file always ends on a whole line: %s,"
+                 " worst loss %zu bytes\n", total, total + 1, crash_ok ? "yes" : "NO", worst_loss);
+    CHECK(crash_ok, "buffered logger survives every power cut");
 
     fprintf(rep, "%d checks, %d failed\n", checks, fails);
     free(fake_img);

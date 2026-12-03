@@ -14,6 +14,16 @@ def read_until(fd, marker=None, timeout=10.0):
                 end = min(end, time.time() + 0.3)   # collect the rest of the line
     return out.decode("utf-8", "replace")
 
+if len(sys.argv) > 1 and sys.argv[1] == "--bootsel":
+    # Lesson 18: opening the port at 1200 baud makes the Pico SDK's USB code
+    # reboot into the BOOTSEL bootloader (PICO_ENABLE_USB_RESET_VIA_BAUD_RATE).
+    fd = os.open("/dev/ttyACM0", os.O_RDWR | os.O_NOCTTY)
+    attr = termios.tcgetattr(fd)
+    attr[4] = attr[5] = termios.B1200
+    termios.tcsetattr(fd, termios.TCSANOW, attr)
+    os.close(fd)
+    sys.exit(0)
+
 fd = os.open("/dev/ttyACM0", os.O_RDWR | os.O_NOCTTY)
 attr = termios.tcgetattr(fd)
 attr[0] = attr[1] = attr[3] = 0                     # raw: no echo, no line editing

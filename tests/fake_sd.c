@@ -18,6 +18,7 @@ uint8_t  *fake_img;
 uint32_t  fake_blocks;
 uint32_t  fake_nwrites;
 uint32_t  fake_write_log[8192];
+int32_t   fake_fail_after = -1;      /* crash injection (lesson 18), -1 = off */
 
 int sd_read_block(sd_t *sd, uint32_t lba, uint8_t buf[SD_BLOCK_SIZE])
 {
@@ -45,6 +46,8 @@ int sd_write_block(sd_t *sd, uint32_t lba, const uint8_t buf[SD_BLOCK_SIZE])
 {
     (void)sd;
     if (lba >= fake_blocks) return -1;
+    if (fake_fail_after == 0) return -1;     /* power is gone: nothing reaches the card */
+    if (fake_fail_after > 0) fake_fail_after--;
     memcpy(fake_img + (size_t)lba * SD_BLOCK_SIZE, buf, SD_BLOCK_SIZE);
     if (fake_nwrites < sizeof fake_write_log / sizeof fake_write_log[0])
         fake_write_log[fake_nwrites] = lba;

@@ -30,6 +30,7 @@ typedef struct {
     /* statistics (lesson 14) */
     uint64_t  n_token_polls;    /* bytes polled while waiting for a data token */
     uint64_t  n_busy_polls;     /* bytes polled while the card was busy        */
+    uint64_t  n_blocks_written; /* blocks the card accepted (lesson 19)         */
 } sd_t;
 
 int  sd_init(sd_t *sd, spi_t *spi, uint32_t fast_hz);

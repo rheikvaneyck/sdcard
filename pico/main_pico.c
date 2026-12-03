@@ -1,5 +1,5 @@
 /*
- * sdpico (lesson 17): the SD card driver and FAT16 code from the Pi,
+ * sdpico (lessons 17, 18): the SD card driver and FAT16 code from the Pi,
  * running on a Raspberry Pi Pico. A small menu over USB serial.
  *
  * Wiring (SPI0):  GP16 = MISO (pin 21)   GP17 = CS   (pin 22)
@@ -8,6 +8,7 @@
  */
 #include "fat16.h"
 #include "hal_pico.h"
+#include "logbuf.h"
 #include "sd.h"
 #include "hardware/adc.h"
 #include "pico/multicore.h"
@@ -34,20 +35,22 @@ static uint32_t core1_stack[8192];
 
 /* ---- stack painting on the target (lesson 16, now on real hardware) ---- */
 
-static uint8_t *paint_below_here(void)
+/* Addresses are computed as integers (uintptr_t): pointer arithmetic that
+ * leaves the object it points into is undefined behaviour in C (lesson 18). */
+static uintptr_t paint_below_here(void)
 {
     volatile uint8_t here;
-    uint8_t *sp = (uint8_t *)&here;
-    uint8_t *bottom = (uint8_t *)core1_stack;
-    memset(bottom, 0xA5, (size_t)(sp - 128 - bottom));     /* leave our own frame alone */
+    uintptr_t sp = (uintptr_t)&here;
+    uintptr_t bottom = (uintptr_t)core1_stack;
+    memset(core1_stack, 0xA5, sp - 128 - bottom);          /* leave our own frame alone */
     return sp;
 }
 
-static size_t used_since(const uint8_t *sp)
+static size_t used_since(uintptr_t sp)
 {
     const uint8_t *p = (const uint8_t *)core1_stack;
-    while (p < sp && *p == 0xA5) p++;
-    return (size_t)(sp - p);
+    while ((uintptr_t)p < sp && *p == 0xA5) p++;
+    return sp - (uintptr_t)p;
 }
 
 /* ---- data callbacks: the fat16 library never sees a FILE* ------------- */
@@ -132,20 +135,115 @@ static void cmd_write_log(void)
         printf("logged 20 temperature readings to %s\n", name);
 }
 
+/* ---- lesson 18: a real data logger ------------------------------------- */
+#define LOGFILE "TEMPLOG.CSV"
+
+/* Append ONE line "ms;temperature" to TEMPLOG.CSV; the first time, create
+ * it with a header. Each call is a complete, crash-safe append. */
+static int append_reading(void)
+{
+    char line[48];
+    int t = temp_tenths();
+    int len = snprintf(line, sizeof line, "%lu;%d.%d\n", (unsigned long)hal_millis(),
+                       t / 10, t < 0 ? -t % 10 : t % 10);
+    fat16_dirent_t d;
+    fs.quiet = 1;                                          /* lesson 19: no "not found" */
+    int exists = fat16_find(&fs, LOGFILE, &d) == 0;
+    fs.quiet = 0;
+    if (!exists) {
+        static const char hdr[] = "ms_since_boot;temperature_C\n";
+        struct mem_reader h = { hdr, sizeof hdr - 1 };
+        if (fat16_put(&fs, "/", LOGFILE, mem_read, &h, sizeof hdr - 1) < 0) return -1;
+    }
+    struct mem_reader m = { line, (size_t)len };
+    return fat16_append(&fs, LOGFILE, mem_read, &m, (uint32_t)len);
+}
+
+/* ---- lesson 19: buffered logging ----------------------------------------- */
+static logbuf_t lb;
+static const char LOGHDR[] = "ms_since_boot;temperature_C\n";
+
+static void reading_line(char *line, size_t cap)
+{
+    int t = temp_tenths();
+    snprintf(line, cap, "%lu;%d.%d\n", (unsigned long)hal_millis(), t / 10, t < 0 ? -t % 10 : t % 10);
+}
+
+/* 100 readings at 10 Hz, either one append each (U) or buffered (L). */
+static void cmd_compare(int buffered)
+{
+    uint64_t w0 = sd.n_blocks_written;
+    char line[48];
+    if (buffered && logbuf_open(&lb, &fs, LOGFILE, LOGHDR, 5000) < 0) return;
+    for (int i = 0; i < 100; i++) {
+        if (buffered) {
+            reading_line(line, sizeof line);
+            if (logbuf_line(&lb, line, hal_millis()) < 0) break;
+        } else if (append_reading() < 0) {
+            break;
+        }
+        sleep_ms(100);
+    }
+    if (buffered) logbuf_flush(&lb);
+    uint64_t w = sd.n_blocks_written - w0;
+    printf("%s: 100 readings, %lu block writes (%.2f per reading)%s\n",
+           buffered ? "buffered" : "unbuffered", (unsigned long)w, w / 100.0,
+           buffered ? "" : "");
+    if (buffered) printf("          %lu flushes\n", (unsigned long)lb.flushes);
+}
+
+/* A real logger: one reading per second, buffered, until a key is pressed. */
+static void cmd_run(void)
+{
+    uint64_t w0 = sd.n_blocks_written;
+    char line[48];
+    if (logbuf_open(&lb, &fs, LOGFILE, LOGHDR, 10000) < 0) return;
+    printf("logging once per second to %s, flushing at least every 10 s; any key stops\n",
+           LOGFILE);
+    uint32_t next = hal_millis();
+    while (getchar_timeout_us(0) == PICO_ERROR_TIMEOUT) {
+        uint32_t now = hal_millis();
+        if ((int32_t)(now - next) >= 0) {                  /* wrap-safe "now >= next" */
+            next += 1000;
+            reading_line(line, sizeof line);
+            printf("  %s", line);
+            if (logbuf_line(&lb, line, now) < 0) printf("  (flush failed, will retry)\n");
+        }
+        logbuf_poll(&lb, now);
+        sleep_ms(10);
+    }
+    logbuf_flush(&lb);
+    printf("stopped: %lu lines, %lu flushes, %lu block writes\n", (unsigned long)lb.lines,
+           (unsigned long)lb.flushes, (unsigned long)(sd.n_blocks_written - w0));
+}
+
 static void help(void)
 {
     printf("\ncommands:  i info   l ls /   t cat DATALOG.TXT   c check   b read benchmark\n"
-           "           w WRITE a temperature log file (changes the card!)   h help\n");
+           "           v show " LOGFILE "   h help\n"
+           "  WRITING (changes the card!):\n"
+           "           w new log file PICOnnn.CSV   a append ONE reading to " LOGFILE "\n"
+           "           U 100 readings at 10 Hz, unbuffered   L the same, buffered\n"
+           "           R log once per second (buffered) until a key is pressed\n");
 }
 
 static void core1_main(void)
 {
+    volatile uint8_t probe;
+    printf("[dbg] core 1 running: stack %p..%p, sp ~%p\n", (void *)core1_stack,
+           (void *)(core1_stack + 8192), (void *)&probe);
     adc_init();
     adc_set_temp_sensor_enabled(true);
     adc_select_input(4);                                   /* input 4 = temperature sensor */
 
     spi_pico_init(&spi, spi0, PIN_MISO, PIN_CS, PIN_SCK, PIN_MOSI, 400000);
-    uint8_t *sp = paint_below_here();
+    printf("[dbg] spi ok, painting\n");
+    uintptr_t sp = paint_below_here();
+    printf("[dbg] before fprintf(stderr)\n");
+    fprintf(stderr, "[dbg] this went to stderr\n");
+    printf("[dbg] after fprintf(stderr)\n");
+    printf("[dbg] painted, sd_init\n");
+    sd.verbose = 1;
     int rc = sd_init(&sd, &spi, FAST_HZ);
     if (rc < 0) {
         printf("sd_init failed at %.1f MHz, retrying at 4 MHz\n", FAST_HZ / 1e6);
@@ -165,7 +263,7 @@ static void core1_main(void)
         int ch = getchar_timeout_us(1000000);
         if (ch == PICO_ERROR_TIMEOUT || ch == '\r' || ch == '\n') continue;
         if (rc != 0 && ch != 'h') { printf("no card\n"); continue; }
-        if (!mounted && strchr("ltcw", ch)) { printf("no volume\n"); continue; }
+        if (!mounted && strchr("ltcwavULR", ch)) { printf("no volume\n"); continue; }
 
         sp = paint_below_here();
         uint64_t t0 = time_us_64();
@@ -177,6 +275,11 @@ static void core1_main(void)
         case 'c': fat16_check(&fs, &r, 1, check_work, sizeof check_work); break;
         case 'b': cmd_bench(); break;
         case 'w': cmd_write_log(); break;
+        case 'a': append_reading(); break;
+        case 'U': cmd_compare(0); break;
+        case 'L': cmd_compare(1); break;
+        case 'R': cmd_run(); break;
+        case 'v': fat16_cat(&fs, LOGFILE, usb_write, NULL); break;
         default:  help(); continue;
         }
         printf("[%c: %.1f ms, stack used %u bytes]\n", ch, (time_us_64() - t0) / 1000.0,

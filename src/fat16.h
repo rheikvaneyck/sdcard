@@ -49,6 +49,8 @@ typedef struct {
 
     /* file data passes through here (lesson 16: instead of malloc) */
     uint8_t  io[FAT16_IO_SECTORS * SD_BLOCK_SIZE];
+
+    int      quiet;             /* 1: fat16_find prints no errors (lesson 19)    */
 } fat16_t;
 
 /* Where a 32-byte directory entry lives on the card (lessons 11, 12). */
@@ -117,6 +119,10 @@ int      fat16_rm(fat16_t *fs, const char *path);
 
 /* lesson 13: "a/b/new" creates directory "new" in "a/b"; rmdir needs it empty */
 int      fat16_mkdir(fat16_t *fs, const char *path);
+
+/* lesson 18: add n bytes (read through `in`) to the end of an existing file */
+int      fat16_append(fat16_t *fs, const char *path, fat16_read_fn in, void *ctx,
+                      uint32_t n);
 int      fat16_rmdir(fat16_t *fs, const char *path);
 /* Read-only consistency check. Returns the number of problems (0 = clean),
  * or -1 on a read error. print = 1 lists each problem on stdout.

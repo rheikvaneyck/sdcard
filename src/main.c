@@ -235,6 +235,7 @@ static void usage(const char *p)
         "  cat <path>        print a file, e.g. cat DATALOG.TXT\n"
         "  chain <path>      show the cluster chain of a file or directory\n"
         "  put <file> [dir]  WRITES: copy a local file onto the card (default dir /)\n"
+        "  append <file> <path>  WRITES: add a local file's bytes to the end of <path>\n"
         "  rm <path>         WRITES: delete a file\n"
         "  mkdir <path>      WRITES: create a directory, e.g. mkdir LOGS/2026\n"
         "  rmdir <path>      WRITES: remove an empty directory\n"
@@ -285,6 +286,7 @@ int main(int argc, char **argv)
     }
     if ((!strcmp(cmd, "put") || !strcmp(cmd, "rm") || !strcmp(cmd, "mkdir") ||
          !strcmp(cmd, "rmdir")) && optind + 1 >= argc) usage(argv[0]);
+    if (!strcmp(cmd, "append") && optind + 2 >= argc) usage(argv[0]);
     if (!strcmp(cmd, "dump") && isatty(STDOUT_FILENO)) {
         fprintf(stderr, "dump writes binary data: redirect it, e.g. > backup.img\n");
         return 2;
@@ -371,6 +373,23 @@ int main(int argc, char **argv)
         rc = wbench(&sd, &spi);
     } else if (!strcmp(cmd, "bench")) {
         rc = bench_read(&sd, &spi, lba, count);
+    } else if (!strcmp(cmd, "append")) {
+        const char *local = argv[optind + 1];
+        struct stat st;
+        FILE *in = fopen(local, "rb");
+        if (!in) {
+            perror(local);
+            rc = 1;
+        } else if (fstat(fileno(in), &st) < 0 || !S_ISREG(st.st_mode) ||
+                   (uint64_t)st.st_size > UINT32_MAX) {
+            fprintf(stderr, "%s: not a regular file below 4 GiB\n", local);
+            rc = 1;
+        } else {
+            fat16_t fs;
+            rc = fat16_mount(&fs, &sd);
+            if (!rc) rc = fat16_append(&fs, argv[optind + 2], file_read, in, (uint32_t)st.st_size);
+        }
+        if (in) fclose(in);
     } else if (!strcmp(cmd, "dump")) {
         static uint8_t big[64 * SD_BLOCK_SIZE];            /* 64 blocks per CMD18 */
         for (uint32_t i = 0; i < count && !rc; ) {

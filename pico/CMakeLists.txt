@@ -12,6 +12,7 @@ add_executable(sdpico
     hal_pico.c
     ../src/sd.c                           # unchanged from the Pi
     ../src/fat16.c                        # unchanged from the Pi
+    ../src/logbuf.c                       # lesson 19
 )
 target_include_directories(sdpico PRIVATE ../src)
 
@@ -19,7 +20,7 @@ target_include_directories(sdpico PRIVATE ../src)
 target_compile_definitions(sdpico PRIVATE FAT16_NAME_MAX=128 FAT16_IO_SECTORS=8)
 
 # Warnings for OUR files only (the SDK's own sources are compiled into the target too)
-set_source_files_properties(main_pico.c hal_pico.c ../src/sd.c ../src/fat16.c
+set_source_files_properties(main_pico.c hal_pico.c ../src/sd.c ../src/fat16.c ../src/logbuf.c
     PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra")
 
 target_link_libraries(sdpico pico_stdlib pico_multicore hardware_spi hardware_adc)
