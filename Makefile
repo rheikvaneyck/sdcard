@@ -28,7 +28,12 @@ build/test_fs: tests/test_fs.c tests/fake_sd.c tests/fake_sd.h src/fat16.c src/l
 build/test_lfn: tests/test_lfn.c src/fat16.c src/*.h build/sd.o build/hal_linux.o | build
 	$(CC) $(CFLAGS) -o $@ tests/test_lfn.c build/sd.o build/hal_linux.o
 
+# Lesson 1: send CMD0 and print what comes back
+probe: build/probe
+build/probe: experiments/probe.c build/hal_linux.o src/hal.h src/hal_linux.h | build
+	$(CC) $(CFLAGS) -o $@ experiments/probe.c build/hal_linux.o
+
 clean:
 	rm -rf build
 
-.PHONY: all clean test
+.PHONY: all clean test probe
