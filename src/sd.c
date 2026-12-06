@@ -25,6 +25,7 @@
 #define CMD58 58   /* READ_OCR                -> R3 */
 #define ACMD41 (0x80 | 41) /* SD_SEND_OP_COND -> R1 (bit7 marks "app cmd") */
 #define ACMD23 (0x80 | 23) /* SET_WR_BLK_ERASE_COUNT -> R1: pre-erase n blocks */
+#define ACMD13 (0x80 | 13) /* SD_STATUS              -> R2 + 64 data bytes */
 
 /* R1 status bits */
 #define R1_IDLE        0x01
@@ -321,6 +322,18 @@ int sd_init(sd_t *sd, spi_t *spi, uint32_t fast_hz)
 
     sd->capacity_bytes = csd_capacity(sd->csd);
     return 0;
+}
+
+/* ACMD13 answers with R2 (R1 plus one status byte), then a 64-byte data
+ * block with CRC16, read like CID and CSD. */
+int sd_read_status(sd_t *sd, uint8_t status[64])
+{
+    uint8_t r1 = send_cmd(sd, ACMD13, 0);
+    uint8_t r2 = rx_byte(sd, 1);
+    int rc = (r1 == 0 && r2 == 0) ? read_data(sd, status, 64) : -1;
+    deselect(sd);
+    if (rc) LOG(sd, "  ACMD13 failed (R1=0x%02X R2=0x%02X)\n", r1, r2);
+    return rc;
 }
 
 static uint32_t block_addr(sd_t *sd, uint32_t lba)

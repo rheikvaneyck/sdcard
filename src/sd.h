@@ -40,5 +40,8 @@ int  sd_read_blocks(sd_t *sd, uint32_t lba, uint32_t n, uint8_t *buf);
 int  sd_write_block(sd_t *sd, uint32_t lba, const uint8_t buf[SD_BLOCK_SIZE]);
 /* n consecutive blocks with ONE command (CMD25), buf holds n * 512 bytes */
 int  sd_write_blocks(sd_t *sd, uint32_t lba, uint32_t n, const uint8_t *buf);
+/* ACMD13: the 64-byte SD status (speed class, allocation unit size).
+ * Read-only. Added after the project, for the blog's part 4. */
+int  sd_read_status(sd_t *sd, uint8_t status[64]);
 const char *sd_type_name(sd_type_t t);
 #endif

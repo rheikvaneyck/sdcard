@@ -39,6 +39,25 @@ static void print_info(const sd_t *sd)
     printf("CSD raw   : "); for (int i = 0; i < 16; i++) printf("%02x", sd->csd[i]); puts("");
 }
 
+/* SD status (ACMD13), 512 bits, bit 511 = MSB of s[0]. Fields per the
+ * SD Physical Layer Simplified Specification, "SD Status". */
+static void print_status(const uint8_t s[64])
+{
+    static const char *speed[] = { "Class 0", "Class 2", "Class 4", "Class 6", "Class 10" };
+    /* AU_SIZE code -> KiB; doubles up to 0xA (8 MB), then 12/16/24/32/64 MB */
+    static const unsigned au_kib[16] = { 0, 16, 32, 64, 128, 256, 512, 1024, 2048,
+                                         4096, 8192, 12288, 16384, 24576, 32768, 65536 };
+    unsigned sc = s[8];                         /* SPEED_CLASS  447:440 */
+    unsigned au = s[10] >> 4;                   /* AU_SIZE      431:428 */
+    unsigned es = (unsigned)s[11] << 8 | s[12]; /* ERASE_SIZE   423:408, in AUs */
+    printf("Speed     : %s\n", sc < 5 ? speed[sc] : "unknown");
+    if (au == 0)
+        printf("AU size   : not defined\n");
+    else
+        printf("AU size   : %u KiB (AU_SIZE=%u), erase in units of %u AU\n",
+               au_kib[au], au, es);
+}
+
 static void print_mbr(const uint8_t *b)
 {
     if (b[510] != 0x55 || b[511] != 0xAA) { puts("No MBR signature (55 AA) in block 0"); return; }
@@ -314,6 +333,8 @@ int main(int argc, char **argv)
 
     if (!strcmp(cmd, "info")) {
         print_info(&sd);
+        uint8_t st[64];
+        if (sd_read_status(&sd, st) == 0) print_status(st);
     } else if (!strcmp(cmd, "read")) {
         if ((rc = sd_read_block(&sd, lba, buf)) == 0) hexdump(buf, sizeof buf, 0);
     } else if (!strcmp(cmd, "mbr")) {
